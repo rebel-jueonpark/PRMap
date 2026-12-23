@@ -92,6 +92,22 @@ def test_a_local_repository(pull):
     assert (c.repo, c.web) == ("acme/shop", "https://github.com/acme/shop")
 
 
+def test_a_github_actions_run_knows_its_pull_request(pull, monkeypatch, tmp_path):
+    pull.git("checkout", "-q", "--detach", "main")
+    pull.git("merge", "-q", "--no-ff", "-m", "Merge 1234567 into 89abcde", "topic")                       # what actions/checkout gives
+    merge = pull.git("rev-parse", "HEAD").strip()
+    event = {"title": "Add c to the shop", "user": {"login": "kim"}, "number": 7, "html_url": URL, "base": {"ref": "main", "sha": pull.moved_on},
+             "head": {"ref": "topic", "label": "kim:topic", "sha": pull.pr}}
+    (tmp_path / "event.json").write_text(json.dumps({"pull_request": event}))
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(tmp_path / "event.json"))
+    monkeypatch.setenv("GITHUB_SHA", merge)
+    c = from_repository(pull.folder, "main")
+    assert (c.base.commit, c.head.commit) == (pull.start, pull.pr)
+    assert (c.title, c.author, c.number, c.url, c.base_name, c.head_name) == ("Add c to the shop", "kim", 7, URL, "main", "kim:topic")
+    c = from_repository(pull.folder, pull.start, pull.moved_on)                                            # some other comparison
+    assert (c.title, c.number, c.head.commit) == ("Something else", None, pull.moved_on)
+
+
 def test_renames_are_followed_and_links_are_not(repo):
     base = repo.commit("Start", {"a.py": A * 9})
     (repo.folder / "link.py").symlink_to("/etc/passwd")

@@ -154,7 +154,7 @@ details > :last-child { margin-bottom: 12px }
   html, body { height: auto }
   body { overflow: visible }
   main { display: block }
-  #map { height: 58vh; min-height: 340px }
+  #map { height: 48vh; min-height: 270px }                 /* leaves room for the tabs below it, which say that there is more */
   #side { border-left: 0; border-top: 1px solid var(--line) }
   #pane { overflow: visible }
   header, .bar { padding-inline: 16px }

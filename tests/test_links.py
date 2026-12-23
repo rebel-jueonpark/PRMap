@@ -405,3 +405,112 @@ def test_cpp_a_function_may_be_called_like_a_type():
     })
     assert links(s) == {"main.cpp::main -> device.cpp::stat", "main.cpp::main -> device.cpp::device_type", "main.cpp::main -> device.h::stat"}
     assert links(s, "inherit") == {"main.cpp::Watch -> device.h::stat"}
+
+
+def test_cpp_smart_pointers_and_templates():
+    s = read({
+        "own.h": """
+            #include <memory>
+            namespace own {
+            template <class T, bool SAFE = true>
+            class Owner : public std::unique_ptr<T> {
+             public:
+              T *operator->() const { return std::unique_ptr<T>::get(); }
+              void Check() const;
+              void Swap();
+            };
+            template <class T> struct Kept { typedef Owner<T> type_t; };
+            template <class T, class... ARGS> typename Kept<T>::type_t make_owner(ARGS &&...args);
+            template <class T> class Row {
+             public:
+              T &operator[](int n);
+              T &First();
+              int Count();
+            };
+            template <class T> using Many = std::vector<Owner<T>>;
+            }
+        """,
+        "tree.h": """
+            #include "own.h"
+            namespace own {
+            struct Leaf {
+              using Ptr = std::shared_ptr<Leaf>;
+              void Grow();
+              void Check();
+            };
+            struct Tree {
+              Owner<Leaf> leaf;
+              std::shared_ptr<Leaf> shared;
+              Row<Owner<Leaf>> row;
+              std::unordered_map<int, Owner<Leaf>> by_id;
+              template <class T> T &Cast();
+            };
+            }
+        """,
+        "ways.cpp": """
+            #include "tree.h"
+            using namespace own;
+            void own_pointer(Tree &t) { t.leaf->Grow(); }
+            void own_method(Tree &t) { t.leaf.Check(); }
+            void std_pointer(Tree &t) { t.shared->Grow(); }
+            void std_method(Tree &t) { t.shared.reset(); t.leaf.release(); }
+            void dereferenced(Tree &t) { (*t.shared).Grow(); }
+            void taken_out(Tree &t) { t.shared.get()->Grow(); }
+            void subscript(Tree &t) { t.row[0]->Grow(); }
+            void returned(Tree &t) { t.row.First()->Grow(); t.row.Count(); }
+            void at_a_key(Tree &t) { t.by_id[1]->Grow(); }
+            void pairs(Tree &t) { for (auto &entry : t.by_id) entry.second->Grow(); }
+            void bound(Tree &t) { for (auto &[id, leaf] : t.by_id) leaf->Grow(); }
+            void found(Tree &t) { auto it = t.by_id.find(1); it->second->Grow(); }
+            void given(Tree &t) { t.Cast<Leaf>().Grow(); }
+            void made() { auto leaf = make_owner<Leaf>(1); leaf->Grow(); }
+            void made_by_std() { auto leaf = std::make_shared<Leaf>(); leaf->Grow(); }
+            void named(Leaf::Ptr leaf) { leaf->Grow(); }
+            void short_name(Many<Leaf> &many) { many[0]->Grow(); }
+            void to_a_pointer(Owner<Leaf> *slot) { slot->Swap(); (*slot)->Grow(); }
+            void from_elsewhere(scoped_refptr<Leaf> leaf, std::stack<Leaf *> stack) { leaf->Grow(); stack.top()->Grow(); }
+            void no_pointer(flat_map<Leaf, int> *map) { map->Check(); std::vector<Leaf>(3).Check(); }
+            void several(Tree &t) {
+              if (t.leaf) { auto x = make_owner<Leaf>(1); x->Grow(); }
+              else { Tree x; x.Cast<Leaf>(); }
+            }
+        """,
+    })
+    ways = {link.split(" -> ")[0].split("::")[1]: set() for link in links(s)}
+    for link in links(s):
+        ways[link.split(" -> ")[0].split("::")[1]].add(link.split("::")[-1])
+    grow = {"Leaf.Grow"}
+    assert ways == {
+        "own_pointer": grow, "own_method": {"Owner.Check"}, "std_pointer": grow, "dereferenced": grow, "taken_out": grow,
+        "subscript": grow, "returned": {"Row.First", "Row.Count", "Leaf.Grow"}, "at_a_key": grow, "pairs": grow, "bound": grow, "found": grow,
+        "given": {"Tree.Cast", "Leaf.Grow"}, "made": {"make_owner", "Leaf.Grow"}, "made_by_std": {"Leaf", "Leaf.Grow"}, "named": grow,
+        "short_name": grow, "to_a_pointer": {"Owner.Swap", "Leaf.Grow"}, "from_elsewhere": grow, "several": {"make_owner", "Leaf.Grow", "Tree", "Tree.Cast"},
+    }
+
+
+def test_cpp_methods_with_one_name():
+    s = read({
+        "db.h": """
+            struct Result { void Print(); };
+            struct Stream { void Print(); };
+            class Db {
+             public:
+              Result Query(const char *sql);
+              template <class... ARGS> Stream Query(const char *sql, ARGS... args) { return Stream(); }
+              Result Join() { return Join(1); }
+              Result Join(int n);
+              template <class T> T Get();
+            };
+            template <class T> T Db::Get() { return T(); }
+        """,
+        "db.cpp": """
+            #include "db.h"
+            Result Db::Query(const char *sql) { return Result(); }
+            Result Db::Join(int n) { return Result(); }
+            void run(Db &db) { db.Query("a").Print(); db.Join(); db.Get<Stream>().Print(); }
+        """,
+    })
+    assert {link for link in links(s) if link.startswith("db.cpp::run")} == {
+        "db.cpp::run -> db.cpp::Db.Query", "db.cpp::run -> db.h::Result.Print", "db.cpp::run -> db.cpp::Db.Join",
+        "db.cpp::run -> db.h::Db.Get", "db.cpp::run -> db.h::Stream.Print",
+    }

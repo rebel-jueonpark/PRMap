@@ -28,6 +28,10 @@ class Rules:
     def prepare(self):
         """Build indexes once every file is known."""
 
+    def replaces(self, cls, d, other) -> bool:
+        """Which of two methods with one name counts in a class: the one written last, unless the language says otherwise."""
+        return True
+
     def importing(self, path, imp, seen=None):
         """The value an import binds, or None when it cannot be found."""
         return None

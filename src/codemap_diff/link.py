@@ -14,11 +14,13 @@ Values used while following names:
     ("s", path, i)           the receiver inside its own class (self, this)
     ("U", path, i)           super() inside a class
     ("C", kind, expr, path, scope)   a container; kind and expr describe its elements
+    ("G", owner, name, types)  an instance of the C++ template `name`; owner is ("I", ..) when it is defined here, else None
     ("K", container, name)   a method of a container
     ("?",)                   a name that exists but about which nothing is known
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 
 from .facts import Def, Facts
@@ -29,10 +31,11 @@ LISTS = {
     "AbstractSet", "MutableSet", "tuple", "Tuple", "deque", "Deque", "AsyncIterator", "AsyncIterable", "AsyncGenerator", "Generator",
     "Queue", "Array", "ReadonlyArray", "ReadonlySet", "Vec", "VecDeque", "HashSet", "BTreeSet", "vector", "array", "span", "ArrayRef",
     "SmallVector", "SmallVectorImpl", "[]", "ArrayList", "LinkedList", "Stream", "ModuleList", "chan", "ContextVar",
+    "unordered_set", "multiset", "unordered_multiset", "forward_list", "initializer_list", "queue", "stack", "priority_queue",
 }
 MAPS = {
     "dict", "Dict", "Mapping", "MutableMapping", "defaultdict", "OrderedDict", "Map", "ReadonlyMap", "WeakMap", "Record", "HashMap", "BTreeMap",
-    "map", "unordered_map", "DenseMap", "StringMap", "TreeMap", "LinkedHashMap", "ConcurrentHashMap", "WeakValueDictionary", "ModuleDict", "IndexMap",
+    "map", "unordered_map", "multimap", "unordered_multimap", "DenseMap", "StringMap", "TreeMap", "LinkedHashMap", "ConcurrentHashMap", "WeakValueDictionary", "ModuleDict", "IndexMap",
 }
 WRAPPERS = {
     "Promise", "PromiseLike", "Readonly", "Partial", "Required", "NonNullable", "Option", "Box", "Arc", "Rc", "RefCell", "Cell", "Mutex",
@@ -40,11 +43,14 @@ WRAPPERS = {
     "Coroutine", "ref", "RefObject", "MutableRefObject", "OwningOpRef", "MutexGuard", "Weak", "OnceCell", "OnceLock", "Lazy", "LazyLock", "LazyCell", "atomic",
 }
 TAKE_ONE = {
-    "get", "pop", "popleft", "popitem", "setdefault", "at", "first", "last", "find", "shift", "peek", "front", "back", "poll", "next", "unwrap",
+    "get", "pop", "popleft", "popitem", "setdefault", "at", "first", "last", "find", "shift", "peek", "top", "front", "back", "poll", "next", "unwrap",
     "expect", "get_mut", "entry", "or_insert", "or_insert_with", "or_default", "pop_front", "pop_back", "first_mut", "last_mut", "iter_mut_next",
 }
 SAME = {"values", "copy", "filter", "slice", "sort", "reverse", "iter", "iter_mut", "into_iter", "values_mut", "clone", "to_vec", "as_ref", "as_mut", "rev", "stream", "collect"}
+HOLDERS = LISTS | MAPS | WRAPPERS | {"pair"}
 OPEN = {"namespace", "module"}
+PAIR = ("first", "second")
+POINTER = re.compile(r"ptr|ref$|pointer", re.I)          # scoped_refptr, QPointer: templates from elsewhere that act like a pointer
 
 
 class Linker:
@@ -63,11 +69,12 @@ class Linker:
         self.stars: dict[str, list] = {}
         self.parts: dict[tuple[str, int], list] = {}      # one type written in several places
         self._mro: dict = {}
+        self._parameters: dict = {}
         self._memo: dict = {}
         self._busy: set = set()
         for path, f in facts.items():
             ids, top = [], {}
-            constructors = self.rules[f.lang].constructors
+            rule = self.rules[f.lang]
             for i, d in enumerate(f.defs):
                 if d.parent < 0:
                     ids.append(f"{path}::{d.name}")
@@ -75,8 +82,10 @@ class Linker:
                         top[d.name] = i
                 else:
                     ids.append(f"{ids[d.parent]}.{d.name}")
-                    if not constructors or d.name != f.defs[d.parent].name:
-                        self.members[(path, d.parent)][d.name] = i
+                    if not rule.constructors or d.name != f.defs[d.parent].name:
+                        members = self.members[(path, d.parent)]
+                        if d.name not in members or rule.replaces(f.defs[d.parent], d, f.defs[members[d.name]]):
+                            members[d.name] = i
                     elif d.form != "declaration":
                         self.makers[(path, d.parent)] = i
             self.ids[path], self.top[path] = ids, top
@@ -181,8 +190,8 @@ class Linker:
                 d = self.facts[path].defs[scope]
                 owner = scope if d.kind == "class" else d.parent
                 return ("s" if kind == "s" else "D", path, owner)
-            if kind == "?":
-                fallback = UNKNOWN
+            if kind in "?TA":
+                fallback = UNKNOWN if kind != "A" else fallback
                 continue
             value = self.bound(path, scope, kind, expr)
             if value and value != UNKNOWN:
@@ -190,20 +199,25 @@ class Linker:
             fallback = UNKNOWN
         return fallback
 
-    def namesakes(self, path, scope, name, member):
+    def namesakes(self, path, scope, variable, member):
         """One function may use a name for several variables. This gives those that have such a member."""
-        f = self.facts[path]
+        f, points = self.facts[path], variable[0] == "p"
+        name = variable[1][1] if points and variable[1][0] == "n" else variable[1] if variable[0] == "n" else None
         while scope >= 0 and (scope, name) not in f.binds:
             scope = f.defs[scope].parent
         for kind, expr in f.binds.get((scope, name), ()) if scope >= 0 else ():
             owner = self.bound(path, scope, kind, expr) if kind in "tve" else None
-            value = self.member(owner, member, call=True) if owner and owner[0] == "I" else None
-            if value and value[0] == "D":
-                yield owner, value
+            for one in (self.pointed(owner), owner) if points else (owner,):
+                value = self.member(one, member, call=True) if one and one[0] in "IG" else None
+                if value and value[0] == "D":
+                    yield one, value
 
     def bound(self, path, scope, kind, expr):
         if kind == "t":
             return self.instance(path, scope, expr)
+        if kind == "B":
+            whole = self.bound(path, scope, *expr[1:])
+            return self.member(whole, PAIR[expr[0]]) if whole and whole[0] == "G" and expr[0] < 2 else None
         value = self.value(path, scope, expr)
         if kind == "e" and value and value[0] == "D":            # for color in Color
             return ("I", *value[1:]) if self.facts[value[1]].defs[value[2]].kind == "class" else None
@@ -227,13 +241,21 @@ class Linker:
                 self._busy.discard(key)
             return value
         if tag == "a":
-            owner = self.value(path, scope, expr[1])
-            return self.member(owner, expr[2]) if owner else None
+            return self.reach(path, scope, expr)[1]
+        if tag == "p":
+            return self.pointed(self.value(path, scope, expr[1]))
         if tag == "c":
             if expr[1] == ("n", "super"):
                 cls = self.enclosing_class(path, scope)
                 return ("U", path, cls) if cls is not None else None
-            return self.result(self.called(path, scope, expr[1]))
+            made = self.called(path, scope, expr[1])
+            if len(expr) == 2:
+                return self.result(made)
+            known = self.result(made, self.at(path, scope, expr[2]))
+            if known or made and made[0] not in "XK?" or not expr[1]:
+                return known
+            whole = expr[1][-1] in HOLDERS                            # std::vector<Foo>(3) makes just that, std::get<Foo>(x) gives a Foo
+            return self.instance(path, scope, ("g", *expr[1:]) if whole else expr[2][0])
         if tag == "i":
             value = self.value(path, scope, expr[1])
             return value if value and value[0] == "D" and self.rule(path).typed_by_brackets else self.element(value, "__getitem__")
@@ -249,7 +271,20 @@ class Linker:
             return ("C", "v", expr[1], path, scope)
         if tag == "g":
             return self.as_type(path, scope, self.value(path, scope, expr[1]))
+        if tag == "@":
+            return self.value(*expr[2:], expr[1])
         return None
+
+    def reach(self, path, scope, expr, call=False):
+        """What x.name or x->name is, after what x is."""
+        owner = self.value(path, scope, expr[1])
+        value = self.member(owner, expr[2], call) if owner else None
+        if expr[1] and expr[1][0] == "p" and (not value or value[0] == "K"):       # x may be a plain pointer to a smart one
+            whole = self.value(path, scope, expr[1][1])
+            other = self.member(whole, expr[2], call) if whole and whole != owner else None
+            if other and other[0] != "K":
+                return whole, other
+        return owner, value
 
     def called(self, path, scope, expr):
         """What a call reaches."""
@@ -286,6 +321,10 @@ class Linker:
                 if value and value != UNKNOWN:
                     return value
             return None
+        if tag == "@":
+            return self.instance(*expr[2:], expr[1])
+        if self.rule(path).pointers:
+            return self.template(path, scope, expr) if tag == "g" else self.renamed(path, scope, expr) or self.made(self.type_name(path, scope, expr))
         if tag == "g":
             last, args = expr[1][-1], expr[2]
             if last in ("type", "Type"):
@@ -303,6 +342,111 @@ class Linker:
             return ("I", value[1], value[2])
         return value if value and value[0] in "IC" else None
 
+    # C++ templates
+    def at(self, path, scope, types):
+        """Types that go to another place, together with the place where they mean what they say."""
+        return tuple(t and (t if t[0] == "@" else ("@", t, path, scope)) for t in types)
+
+    def template(self, path, scope, expr):
+        """An object of the type X<A, B>."""
+        name, types, value = expr[1][-1], self.at(path, scope, expr[2]), self.type_name(path, scope, expr[1])
+        if value and value[0] == "D":
+            return self.made(value, types)
+        if name in LISTS or name in MAPS:
+            return self.held(("G", None, name, types))
+        return ("G", None, name, types) if any(types) else None
+
+    def made(self, value, types=()):
+        """An object of a class, or of what a short name of a type stands for."""
+        if not value or value[0] != "D":
+            return value if value and value[0] in "ICG" else None
+        _, path, i = value
+        d = self.facts[path].defs[i]
+        if d.kind != "class":
+            return None
+        if d.form == "type" and d.bases and value not in self._busy:
+            self._busy.add(value)
+            try:
+                known = self.instance(path, i, filled(d.bases[0], self.given(path, i, types)))
+            finally:
+                self._busy.discard(value)
+            if known and known[0] in "CG":
+                return known
+        return ("G", ("I", path, i), d.name, types) if any(types) else ("I", path, i)
+
+    def renamed(self, path, scope, expr):
+        """An object of a type with a short name that a class or a function gives it: using Ptr = std::shared_ptr<Foo>;"""
+        f, types = self.facts[path], ()
+        if expr[0] == "n":
+            while scope >= 0 and (scope, expr[1]) not in f.binds:
+                scope = f.defs[scope].parent
+            places = [(path, scope)]
+        elif expr[0] == "a" and expr[1]:
+            if expr[1][0] == "g":
+                if expr[2] in ("iterator", "const_iterator", "reverse_iterator", "value_type"):       # std::vector<Foo>::iterator
+                    held = self.instance(path, scope, expr[1])
+                    if held and held[0] == "C":
+                        return self.element(held)
+                types = self.at(path, scope, expr[1][2])
+            owner = self.type_name(path, scope, expr[1])
+            places = self.mro(*owner[1:]) if owner and owner[0] == "D" and self.facts[owner[1]].defs[owner[2]].kind == "class" else ()
+        else:
+            return None
+        for p, k in places:                                            # a class and its bases: the types are given to the first one
+            for kind, typed in self.facts[p].binds.get((k, expr[-1]), ()) if k >= 0 else ():
+                if kind == "A" and typed != expr and (p, k, typed) not in self._busy:
+                    self._busy.add((p, k, typed))
+                    try:
+                        return self.instance(p, k, filled(typed, self.given(p, k, types)))
+                    finally:
+                        self._busy.discard((p, k, typed))
+        return None
+
+    def given(self, path, i, types) -> dict:
+        """What the parameters of a template stand for, by their names."""
+        if not types:
+            return {}
+        if path not in self._parameters:
+            known = self._parameters[path] = defaultdict(dict)
+            for (scope, name), binds in self.facts[path].binds.items():
+                if binds[0][0] == "T":
+                    known[scope][name] = binds[0][1][0]
+        return {name: types[n] for name, n in self._parameters[path].get(i, {}).items() if n < len(types) and types[n]}
+
+    def held(self, value):
+        """What an instance of a template holds, going by what templates with its name usually do."""
+        _, _, name, types = value
+        if name in MAPS:
+            return ("C", "m", types[:2], "", -1) if any(types[:2]) else None
+        held = types[0] if types else None
+        if held and name in LISTS:
+            return ("C", "t", held, *held[2:])
+        return self.instance(*held[2:], held[1]) if held else None
+
+    def through(self, value, name, types=()):
+        """What a method of an instance of a template gives."""
+        _, owner, _, own = value
+        found = self.class_member(owner[1], owner[2], name) if owner else None
+        if not found or found[0] != "D":
+            return None
+        _, path, i = found
+        parent = self.facts[path].defs[i].parent
+        names = {}
+        if (path, parent) == owner[1:] or (path, parent) in self.parts.get(owner[1:], ()):
+            names = {**self.given(path, i, own), **self.given(owner[1], owner[2], own)}
+        known = self.result(found, types, names)
+        return known if known != UNKNOWN else None
+
+    def pointed(self, value):
+        """What * and -> of a C++ value lead to. For a plain pointer that is the thing itself."""
+        if not value or value[0] not in "IG":
+            return value
+        whole = value if value[0] == "G" else ("G", value, "", ())
+        known = self.through(whole, "operator->")
+        if known:
+            return known
+        return self.held(whole) if whole[2] in WRAPPERS or POINTER.search(whole[2]) else value
+
     def defined_here(self, value, name):
         """Whether a type is one of this repository, and not just a short way to write a common one: type Result<T> = io::Result<T>"""
         if not value or value[0] != "D":
@@ -314,7 +458,9 @@ class Linker:
     def type_name(self, path, scope, expr):
         """A name in type position. A class body or parameter of the same name does not hide a type."""
         value = self.value(path, scope, expr)
-        if value is None or value == UNKNOWN or value[0] in "IsC":
+        if expr[0] == "@":
+            return self.type_name(*expr[2:], expr[1])
+        if value is None or value == UNKNOWN or value[0] in "IsCG":
             if expr[0] == "n":
                 return self.rule(path).outer_name(path, scope, expr[1])
             if expr[0] == "a" and expr[1] and expr[1][0] == "n":             # def draw(box: box.Box)
@@ -332,6 +478,9 @@ class Linker:
         """One of the things a value holds. `how` is the method that Python would ask first."""
         if value and value[0] == "C" and value not in self._busy:      # x = [x[0]] leads back to itself
             _, kind, expr, path, scope = value
+            if kind == "m":                                            # the pairs in a C++ map, or what is at a key
+                pair = ("G", None, "pair", expr)
+                return self.member(pair, "second") if how == "__getitem__" else pair
             self._busy.add(value)
             try:
                 return self.bound(path, scope, kind, expr)
@@ -351,6 +500,13 @@ class Linker:
                 return self.field(value[1], value[2], "[]")          # a type that is a list of its own
             finally:
                 self._busy.discard(value)
+        if value and value[0] == "G":
+            _, owner, name, _ = value
+            known = self.through(value, "operator[]")
+            if known or owner and name not in HOLDERS:
+                return known
+            held = self.held(value)
+            return self.element(held) if held and held[0] == "C" else held
         return None
 
     def member(self, value, name, call=False):
@@ -362,6 +518,14 @@ class Linker:
         if tag == "X":
             return ("X", f"{value[1]}.{name}")
         if tag == "C":
+            return ("K", value, name)
+        if tag == "G":
+            if value[2] == "pair" and name in PAIR:
+                part = value[3][PAIR.index(name)] if len(value[3]) > PAIR.index(name) else None
+                return self.instance(*part[2:], part[1]) if part else None
+            found = self.member(value[1], name, call) if value[1] else None
+            if found and found[0] != "K" and (call or found[0] != "D" or self.facts[found[1]].defs[found[2]].kind == "class"):
+                return found
             return ("K", value, name)
         if tag in "DIsU":
             _, path, i = value
@@ -475,8 +639,8 @@ class Linker:
             scope = defs[scope].parent
         return None
 
-    def result(self, value):
-        """What calling this value gives."""
+    def result(self, value, types=(), names=None):
+        """What calling this value gives. `types` and `names` say what the parameters of a C++ template stand for."""
         if not value:
             return None
         tag = value[0]
@@ -484,18 +648,27 @@ class Linker:
             _, path, i = value
             d = self.facts[path].defs[i]
             if d.kind == "class":
-                return ("I", path, i)
+                return self.made(value, types) if self.rule(path).pointers else ("I", path, i)
             if d.returns:
                 if d.returns == ("n", "Self") and d.parent >= 0:
                     return ("I", path, d.parent)
-                return self.instance(path, i if self.rule(path).spaces else d.parent, d.returns)
+                returns = filled(d.returns, {**(names or {}), **self.given(path, i, types)}) if names or types else d.returns
+                return self.instance(path, i if self.rule(path).spaces else d.parent, returns)
             return None
         if tag == "K":
             _, box, name = value
+            if box[0] == "G":
+                _, owner, kind, _ = box
+                known = self.through(box, name, types)
+                if known or owner and kind not in HOLDERS:
+                    return known
+                box = self.held(box)
+                if not box or box[0] != "C":
+                    return box if name in self.rules["cpp"].handed_on else None
             if box[0] != "C":                        # shared.lock() still gives what is shared
                 return box
             if name in TAKE_ONE:
-                return self.element(box)
+                return self.element(box, "__getitem__" if name == "at" else "__iter__")
             return box if name in SAME else None
         if tag == "I" and self.facts[value[1]].defs[value[2]].form == "enum":
             return value                             # Kind::A(x) is a Kind
@@ -508,10 +681,9 @@ class Linker:
             value = self.value(path, scope, expr[1])
             expr = expr[1] if value and value[0] == "D" else expr
         if expr[0] == "a":
-            owner = self.value(path, scope, expr[1])
-            value = self.member(owner, expr[2], call=True) if owner else None
-            if not value and expr[1] and expr[1][0] == "n":
-                owner, value = next(self.namesakes(path, scope, expr[1][1], expr[2]), (owner, None))
+            owner, value = self.reach(path, scope, expr, call=True)
+            if expr[1] and (not value or value[0] == "K" and owner[0] == "G"):
+                owner, value = next(self.namesakes(path, scope, expr[1], expr[2]), (owner, value))
             if not owner:
                 return None
             sure = owner[0] in "MPDsU"
@@ -522,6 +694,8 @@ class Linker:
             owner, sure = None, expr[0] in "ng"
         if not value:
             return "external" if owner and owner[0] == "K" else None
+        if value[0] == "G" and value[1]:
+            value = value[1]
         tag = value[0]
         if tag == "X" or tag == "K":
             return "external"
@@ -536,3 +710,14 @@ class Linker:
                     return found[1], found[2], "inferred"
             return None
         return None
+
+
+def filled(expr, names):
+    """A type, with the parameters of a template replaced by what they stand for."""
+    if not names or not expr:
+        return expr
+    if expr[0] == "n":
+        return names.get(expr[1], expr)
+    if expr[0] == "g":
+        return ("g", expr[1], tuple(filled(t, names) for t in expr[2]))
+    return ("a", filled(expr[1], names), expr[2]) if expr[0] == "a" else expr

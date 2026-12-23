@@ -164,13 +164,29 @@ def _pull_info(host, owner, repo, number) -> dict | None:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=15) as answer:
-            data = json.load(answer)
-        return {
-            "title": data["title"], "author": (data.get("user") or {}).get("login", ""), "base": data["base"]["ref"], "base_sha": data["base"]["sha"],
-            "head": data["head"]["label"] if data["head"].get("label") else data["head"]["ref"],
-        }
+            return _about(json.load(answer))
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
         return None
+
+
+def _about(data: dict) -> dict:
+    """What GitHub says about a pull request."""
+    return {
+        "title": data["title"], "author": (data.get("user") or {}).get("login", ""), "base": data["base"]["ref"], "base_sha": data["base"]["sha"],
+        "head": data["head"]["label"] if data["head"].get("label") else data["head"]["ref"],
+    }
+
+
+def _run_for(commit: str) -> dict:
+    """The pull request that this GitHub Actions run is about, when that is what was checked out."""
+    try:
+        with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+            data = json.load(f)["pull_request"]
+        if commit in (os.environ.get("GITHUB_SHA"), data["head"]["sha"]):
+            return {**_about(data), "sha": data["head"]["sha"], "number": data["number"], "url": data["html_url"]}
+    except (KeyError, TypeError, OSError, ValueError):
+        pass
+    return {}
 
 
 def _default_branch(git: Git) -> str:
@@ -223,10 +239,14 @@ def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambd
     if not git.line("rev-parse", "--git-dir", check=False):
         raise SourceError(f"git 저장소가 아닙니다: {folder}")
     tip, new = git.commit(base), git.commit(head)
+    pull = _run_for(new)
+    if pull:                                                       # its own last commit, not the merge that GitHub made to test it
+        new = git.line("rev-parse", "--verify", "--quiet", f"{pull['sha']}^{{commit}}", check=False) or new
     fork = git.line("merge-base", tip, new, check=False) or tip
     change = _between(git, fork, new, say)
-    change.title = git.line("log", "-1", "--format=%s", new)
-    change.base_name, change.head_name = base, head
+    change.title = pull.get("title") or git.line("log", "-1", "--format=%s", new)
+    change.base_name, change.head_name = pull.get("base", base), pull.get("head", head)
+    change.number, change.url, change.author = pull.get("number"), pull.get("url", ""), pull.get("author", "")
     change.repo = Path(git.line("rev-parse", "--show-toplevel", check=False) or str(folder)).resolve().name
     origin = git.line("config", "--get", "remote.origin.url", check=False)
     m = re.match(r"^(?:https?://(?:[^@/]+@)?|ssh://git@|git@)([^/:]+)[/:]([^/]+)/(.+?)(?:\.git)?/?$", origin)

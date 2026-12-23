@@ -64,6 +64,12 @@ class CppRules(Rules):
                     (self.promises if kind == "promise" else self.wholes)[name].add(path)
         self.join_parts()
 
+    def replaces(self, cls, d, other):
+        """Code written below the class says most, then what is only declared here: inline are mostly short forms of that."""
+        def rank(d):
+            return plainness(d), 1 if d.form == "declaration" else 0 if cls.line <= d.line <= cls.end else 2, d.returns is not None
+        return rank(d) > rank(other)
+
     def space(self, path, i) -> str:
         """The namespace of a definition. C has none: what stands in a .c file is for `#ifdef __cplusplus`."""
         return "" if path.endswith(".c") else self.moved.get((path, i)) or self.facts[path].defs[i].space
@@ -275,7 +281,7 @@ class CppRules(Rules):
             space = self.space(p, i)
             if space not in near and not plain or p != path and p not in self.seen(path):
                 continue
-            key = (-near.get(space, 0), d.kind != "class", d.form != "declaration", p == path, closeness(p, path), p)
+            key = (-near.get(space, 0), d.kind != "class", plainness(d) > -2, d.form != "declaration", p == path, closeness(p, path), p)
             if rank is None or key > rank:
                 best, rank = (p, i), key
         return ("D", *self.implementation(*best)) if best else None
@@ -359,6 +365,11 @@ class CppRules(Rules):
 
 def is_header(path) -> bool:
     return path.rsplit(".", 1)[-1].startswith(("h", "i", "tpp", "cuh"))
+
+
+def plainness(d) -> int:
+    """Of functions with one name, a template counts less, and least what is written for one type of a template."""
+    return 0 if not d.sig.startswith("template") else -2 if d.sig[8:].lstrip().startswith("<>") else -1
 
 
 def names_of(expr) -> list[str]:

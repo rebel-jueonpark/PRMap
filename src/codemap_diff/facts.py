@@ -7,16 +7,20 @@ Expressions are kept as small tuples:
 
     ("n", name)            a name
     ("a", expr, attr)      member access; expr may be None when the receiver is not a simple path
-    ("c", expr)            the result of calling expr
+    ("c", expr)            the result of calling expr; a third part holds the types it is given, as in make<Foo>()
+    ("p", expr)            what expr points to: *x in C++, and the x of x->name
     ("i", expr)            an element of expr (subscript, or the loop variable over expr)
     ("o", (expr, ...))     any one of these (x or y, a if c else b, unions)
     ("g", expr, (args,))   a generic type, such as list[Foo]
     ("t", type)            a value declared or cast to a type
     ("l", expr)            a list whose elements are expr
     ("v", expr)            as a type: whatever type the value expr has (typeof x)
+    ("@", type, path, scope)   a type as it is meant at that place; only made while linking
 
 Bindings say what a local name or an attribute stands for: ("t", type), ("v", value),
-("e", iterable), ("s", None) for the receiver, ("S", None) for the receiver's class and
+("e", iterable), ("s", None) for the receiver, ("S", None) for the receiver's class,
+("A", type) for a short name of a type, ("T", (n,)) for parameter n of a template,
+("B", (n, kind, expr)) for part n of something that is bound like ("v", ..) or ("e", ..), and
 ("?", None) for a local name about which nothing is known (it still hides outer names).
 """
 from __future__ import annotations

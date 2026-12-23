@@ -40,10 +40,17 @@ GRAMMARS = {"c": (Parser(C), Query(C, BOTH)), "cpp": (Parser(CPP), Query(CPP, BO
 
 OPENS = re.compile(r"^(?:inline\s+)?namespace\s+([\w:]+)\s*\{")
 CASTS = {"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "dyn_cast", "cast", "dyn_cast_or_null", "cast_or_null", "bit_cast", "down_cast"}
-MAKERS = CASTS | {"make_unique", "make_shared", "make_intrusive", "make_ref", "allocate_shared", "any_cast", "get_if"}
+MAKERS = {**dict.fromkeys(CASTS | {"any_cast", "get_if"}), "make_unique": "unique_ptr", "make_shared": "shared_ptr", "allocate_shared": "shared_ptr", "make_intrusive": "intrusive_ptr", "make_ref": "ref"}      # what they make, if it is a smart pointer
 PASSED_ON = {"move", "forward", "ref", "cref", "as_const", "exchange"}
 FORMS = {"class_specifier": "class", "struct_specifier": "struct", "union_specifier": "union", "enum_specifier": "enum"}
 AROUND = {"pointer_declarator", "reference_declarator", "init_declarator", "array_declarator", "parenthesized_declarator", "attributed_declarator", "function_declarator"}
+
+
+def within(outer, expr):
+    """a::b<T>::c for outer = a and expr = b<T>::c."""
+    if expr[0] == "n":
+        return ("a", outer, expr[1])
+    return (expr[0], within(outer, expr[1]), expr[2])
 
 
 def parse(path: str, src: bytes, keep: bool = False) -> Facts:
@@ -100,22 +107,23 @@ class CppReader(Reader):
         if kind == "this":
             return ("n", "this")
         if kind == "field_expression":
-            name = self.segments(node.child_by_field_name("field"))
-            return ("a", self.ex(node.child_by_field_name("argument")), name[-1]) if name else None
+            name, owner = self.segments(node.child_by_field_name("field")), self.ex(node.child_by_field_name("argument"))
+            if owner and self.text(node.child_by_field_name("operator")) == "->":
+                owner = ("p", owner)
+            return ("a", owner, name[-1]) if name else None
         if kind in ("qualified_identifier", "template_function"):
             names = self.segments(node)
             return path_of(names) if names else None
         if kind == "call_expression":
             fn, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             names = self.segments(fn)
-            if names and names[-1] in MAKERS:
-                typed = self.first_argument(fn)
-                if typed:
-                    return ("t", typed)
+            given = self.given(fn)
+            if names and names[-1] in MAKERS and given and given[0]:
+                return ("t", ("g", ("n", MAKERS[names[-1]]), given[:1]) if MAKERS[names[-1]] else given[0])
             if names and names[-1] in PASSED_ON:
                 return self.ex(self.inner(args))
             callee = self.ex(fn)
-            return ("c", callee) if callee else None
+            return ("c", callee, given) if callee and any(given) else ("c", callee) if callee else None
         if kind in ("new_expression", "cast_expression", "compound_literal_expression"):
             typed = self.tx(node.child_by_field_name("type"))
             return ("t", typed) if typed else None
@@ -123,7 +131,8 @@ class CppReader(Reader):
             value = self.ex(node.child_by_field_name("argument"))
             return ("i", value) if value else None
         if kind == "pointer_expression":
-            return self.ex(node.child_by_field_name("argument"))
+            value = self.ex(node.child_by_field_name("argument"))
+            return ("p", value) if value and self.text(node.child_by_field_name("operator")) == "*" else value
         if kind in ("parenthesized_expression", "co_await_expression"):
             return self.ex(self.inner(node))
         if kind == "conditional_expression":
@@ -134,12 +143,12 @@ class CppReader(Reader):
     def inner(node):
         return next((c for c in node.named_children if c.type != "comment"), None) if node is not None else None
 
-    def first_argument(self, fn):
-        """T in make_unique<T>."""
-        while fn is not None and fn.type == "qualified_identifier":
-            fn = fn.child_by_field_name("name")
+    def given(self, fn) -> tuple:
+        """The types in make<A, B>(..)."""
+        while fn is not None and fn.type in ("qualified_identifier", "field_expression"):
+            fn = fn.child_by_field_name("name" if fn.type == "qualified_identifier" else "field")
         args = fn.child_by_field_name("arguments") if fn is not None and fn.type in ("template_function", "template_method") else None
-        return self.tx(self.inner(args))
+        return tuple(self.tx(a) for a in args.named_children if a.type != "comment") if args is not None else ()
 
     def tx(self, node):
         if node is None:
@@ -153,15 +162,9 @@ class CppReader(Reader):
             base, args = self.tx(node.child_by_field_name("name")), node.child_by_field_name("arguments")
             return ("g", base, tuple(self.tx(a) for a in args.named_children if a.type != "comment") if args is not None else ()) if base else None
         if kind == "qualified_identifier":
-            name = node
-            while name is not None and name.type == "qualified_identifier":
-                name = name.child_by_field_name("name")
-            names = self.segments(node)
-            if not names:
-                return None
-            args = name.child_by_field_name("arguments") if name is not None and name.type == "template_type" else None
-            base = path_of(names)
-            return ("g", base, tuple(self.tx(a) for a in args.named_children if a.type != "comment")) if args is not None else base
+            around = None if any(c.is_missing for c in node.children) else node.child_by_field_name("scope")
+            outer, inner = self.tx(around), self.tx(node.child_by_field_name("name"))
+            return inner if around is None or inner is None else within(outer, inner) if outer else None
         if kind in FORMS:
             return self.tx(node.child_by_field_name("name"))
         if kind == "dependent_type":
@@ -333,10 +336,10 @@ class CppReader(Reader):
 
     def parameters_of_template(self, outer, scope):
         while outer is not None and outer.type == "template_declaration":
-            for p in outer.child_by_field_name("parameters").named_children:
+            for n, p in enumerate(c for c in outer.child_by_field_name("parameters").named_children if c.type != "comment"):
                 name = p.child_by_field_name("name") or next((c for c in p.named_children if c.type == "type_identifier"), None)
                 if name is not None and "type" in p.type:
-                    self.set(scope, self.text(name), "?", None)
+                    self.set(scope, self.text(name), "T", (n,))
             outer = next((c for c in outer.named_children if c.type == "template_declaration"), None)
 
     def on_function(self, node, scope):
@@ -467,8 +470,7 @@ class CppReader(Reader):
             if label is None:
                 continue
             if label.type == "structured_binding_declarator":
-                for part in label.named_children:
-                    self.set(scope, self.text(part), "?", None)
+                self.parts_of(label, scope, "v", self.ex(declarator.child_by_field_name("value")))
                 continue
             names = self.segments(label)
             if not names or len(names) > 1:
@@ -485,6 +487,11 @@ class CppReader(Reader):
                     self.call(node, scope, kind if kind[0] == "g" and kind[1] != ("n", "[]") else ("g", kind[2][0] if kind[0] == "g" else kind, ()))
             else:
                 self.set(scope, names[0], "v", self.ex(value))
+
+    def parts_of(self, label, scope, kind, expr):
+        """auto [a, b] = expr;"""
+        for n, part in enumerate(label.named_children):
+            self.set(scope, self.text(part), "B" if expr else "?", (n, kind, expr) if expr else None)
 
     @staticmethod
     def is_local(node) -> bool:
@@ -507,6 +514,8 @@ class CppReader(Reader):
         name = self.text(label)
         if scope >= 0:
             self.set(scope, name, "v", typed[1] if typed and typed[0] == "g" else typed)
+            if typed:
+                self.set(scope, name, "A", typed)
             return
         if typed == ("n", name):                                                  # typedef struct node node;
             return
@@ -515,6 +524,7 @@ class CppReader(Reader):
         body = inner.child_by_field_name("body") if node.type == "type_definition" and inner is not None else None
         sig = f"typedef {typed[1]} {name}" if body is not None and typed else one_line(OPENING.sub(b"", bytes(self.clean[outer.start_byte:outer.end_byte])))
         index = self.add(node, name, "class", -1, outer=outer, form="type", sig=sig)
+        self.parameters_of_template(outer, index)
         if body is not None:
             self.cuts[-1].pop()
         if typed:
@@ -544,8 +554,7 @@ class CppReader(Reader):
         if label is None:
             return
         if label.type == "structured_binding_declarator":
-            for part in label.named_children:
-                self.set(scope, self.text(part), "?", None)
+            self.parts_of(label, scope, "e", self.ex(node.child_by_field_name("right")))
         elif label.type == "identifier":
             typed = self.of(node)
             self.set(scope, self.text(label), "t" if typed else "e", typed or self.ex(node.child_by_field_name("right")))
@@ -568,7 +577,7 @@ class CppReader(Reader):
         if names and names[-1] in CASTS or fn.type == "primitive_type":
             return
         if names and names[-1] in MAKERS:
-            typed = self.first_argument(fn)
+            typed = next(iter(self.given(fn)), None)
             if typed:
                 self.call(node, scope, typed if typed[0] == "g" else ("g", typed, ()))
                 return
