@@ -25,7 +25,7 @@ PR 하나가 저장소의 구조를 어떻게 바꾸는지 보여 주는 도구�
 Python 3.10 이상과 git이 필요합니다.
 
 ```bash
-pip install /path/to/codemap-pr-diff
+pip install codemap-pr-diff-0.2.0.zip      # 받은 압축 파일이나, 이 폴더의 경로
 
 # GitHub PR
 codemap-diff https://github.com/vllm-project/vllm/pull/72818
@@ -80,7 +80,7 @@ codemap-diff https://github.com/OWNER/REPO/pull/123 -f html,md -o result
 | C, C++ | clang | LevelDB, Redis | 99.4% 이상 | 88~91% |
 | Rust | rust-analyzer | mini-redis, fd | 99.3% 이상 | 89~97% |
 
-찾음이 낮은 곳에는 이유가 있습니다. hono는 콜백 인자의 타입을 추론해야 알 수 있는 호출(`app.get('/', c => c.text())`)이 많습니다. C와 C++에서 빠진 것은 대부분 연산자(`a = b`, `a == b`)이거나 매크로를 펼쳐야 보이는 호출입니다.
+찾음이 낮은 곳에는 이유가 있습니다. hono는 콜백 인자의 타입을 추론해야 알 수 있는 호출(`app.get('/', c => c.text())`)이 많습니다. C와 C++에서 빠진 것은 대부분 연산자(`a = b`, `a == b`)이거나 매크로를 펼쳐야 보이는 호출입니다. JavaScript는 TypeScript와 같은 방식으로 읽지만 따로 재지 않았고, 비공개 저장소에서도 아직 재지 않았습니다.
 
 정의가 바뀌었는지(이름, 시그니처, 본문, 데코레이터)는 vLLM의 실제 커밋 24개에서 Python의 `ast`가 말하는 답과 7,336번 비교해 모두 같았습니다.
 
