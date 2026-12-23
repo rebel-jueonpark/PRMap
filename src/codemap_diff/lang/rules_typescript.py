@@ -5,7 +5,7 @@ import json
 import posixpath
 import re
 
-from .rules import Rules, files_of
+from .rules import Rules, files_of, nearest
 
 ENDINGS = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 SWAP = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
@@ -41,7 +41,7 @@ class TypeScriptRules(Rules):
             here = posixpath.dirname(p)
             if name == "package.json":
                 if isinstance(data.get("name"), str) and "node_modules" not in p:
-                    self.packages[data["name"]] = (here, data)
+                    self.packages.setdefault(data["name"], {})[here] = data
             elif name in ("tsconfig.json", "jsconfig.json") or here not in self.projects:
                 base, paths = self.paths_of(p, parsed)
                 if paths or base is not None:
@@ -123,7 +123,8 @@ class TypeScriptRules(Rules):
         for n in range(len(parts), 0, -1):
             known = self.packages.get("/".join(parts[:n]))
             if known:
-                return self.in_package(*known, "/".join(parts[n:]))
+                hits = (self.in_package(folder, known[folder], "/".join(parts[n:])) for folder in nearest(known, here + "/"))
+                return next(filter(None, hits), None)
         return None
 
     def in_package(self, folder, data, rest):

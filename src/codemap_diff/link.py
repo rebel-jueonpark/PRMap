@@ -28,7 +28,7 @@ LISTS = {
     "list", "List", "Sequence", "MutableSequence", "Iterable", "Iterator", "Collection", "set", "Set", "frozenset", "FrozenSet",
     "AbstractSet", "MutableSet", "tuple", "Tuple", "deque", "Deque", "AsyncIterator", "AsyncIterable", "AsyncGenerator", "Generator",
     "Queue", "Array", "ReadonlyArray", "ReadonlySet", "Vec", "VecDeque", "HashSet", "BTreeSet", "vector", "array", "span", "ArrayRef",
-    "SmallVector", "SmallVectorImpl", "[]", "ArrayList", "LinkedList", "Stream", "ModuleList", "chan",
+    "SmallVector", "SmallVectorImpl", "[]", "ArrayList", "LinkedList", "Stream", "ModuleList", "chan", "ContextVar",
 }
 MAPS = {
     "dict", "Dict", "Mapping", "MutableMapping", "defaultdict", "OrderedDict", "Map", "ReadonlyMap", "WeakMap", "Record", "HashMap", "BTreeMap",
@@ -120,7 +120,7 @@ class Linker:
                     if value:
                         return value
                 if d.kind == "class":
-                    if inner or opened or rule.implicit_this:
+                    if opened or rule.implicit_this or inner and rule.body_sees_members:
                         found = self.class_member(path, scope, name)
                         if found:
                             return found
@@ -187,10 +187,23 @@ class Linker:
             fallback = UNKNOWN
         return fallback
 
+    def namesakes(self, path, scope, name, member):
+        """One function may use a name for several variables. This gives those that have such a member."""
+        f = self.facts[path]
+        while scope >= 0 and (scope, name) not in f.binds:
+            scope = f.defs[scope].parent
+        for kind, expr in f.binds.get((scope, name), ()) if scope >= 0 else ():
+            owner = self.bound(path, scope, kind, expr) if kind in "tve" else None
+            value = self.member(owner, member, call=True) if owner and owner[0] == "I" else None
+            if value and value[0] == "D":
+                yield owner, value
+
     def bound(self, path, scope, kind, expr):
         if kind == "t":
             return self.instance(path, scope, expr)
         value = self.value(path, scope, expr)
+        if kind == "e" and value and value[0] == "D":            # for color in Color
+            return ("I", *value[1:]) if self.facts[value[1]].defs[value[2]].kind == "class" else None
         return self.element(value) if kind == "e" else value
 
     # -- expressions ----------------------------------------------------------
@@ -219,7 +232,8 @@ class Linker:
                 return ("U", path, cls) if cls is not None else None
             return self.result(self.called(path, scope, expr[1]))
         if tag == "i":
-            return self.element(self.value(path, scope, expr[1]))
+            value = self.value(path, scope, expr[1])
+            return value if value and value[0] == "D" and self.rule(path).typed_by_brackets else self.element(value, "__getitem__")
         if tag == "o":
             for option in expr[1]:
                 value = self.value(path, scope, option)
@@ -274,13 +288,11 @@ class Linker:
             if last in ("type", "Type"):
                 return self.value(path, scope, args[0]) if args else None
             if last in LISTS or last in MAPS:
-                own = self.value(path, scope, expr[1])
-                if not (own and own[0] == "D"):
+                if not self.defined_here(self.value(path, scope, expr[1]), last):
                     at = 1 if last in MAPS else 0
                     return ("C", "t", args[at], path, scope) if len(args) > at and args[at] else None
             if last in WRAPPERS:
-                own = self.value(path, scope, expr[1])
-                if not (own and own[0] == "D"):
+                if not self.defined_here(self.value(path, scope, expr[1]), last):
                     return self.instance(path, scope, args[-1] if last == "Coroutine" else args[0]) if args and args[0] else None
             return self.instance(path, scope, expr[1])
         value = self.type_name(path, scope, expr)
@@ -288,19 +300,46 @@ class Linker:
             return ("I", value[1], value[2])
         return value if value and value[0] in "IC" else None
 
+    def defined_here(self, value, name):
+        """Whether a type is one of this repository, and not just a short way to write a common one: type Result<T> = io::Result<T>"""
+        if not value or value[0] != "D":
+            return False
+        d = self.facts[value[1]].defs[value[2]]
+        base = d.bases[0] if d.form == "type" and d.bases else None
+        return not base or (base[1] if base[0] == "g" else base)[-1] != name
+
     def type_name(self, path, scope, expr):
         """A name in type position. A class body or parameter of the same name does not hide a type."""
         value = self.value(path, scope, expr)
-        if (value is None or value == UNKNOWN or value[0] in "IsC") and expr[0] == "n":
-            value = self.rule(path).outer_name(path, scope, expr[1])
+        if value is None or value == UNKNOWN or value[0] in "IsC":
+            if expr[0] == "n":
+                return self.rule(path).outer_name(path, scope, expr[1])
+            if expr[0] == "a" and expr[1] and expr[1][0] == "n":             # def draw(box: box.Box)
+                owner = self.type_name(path, scope, expr[1])
+                return self.member(owner, expr[2]) if owner and owner[0] in "MPX" else value
         return value
 
-    def element(self, value):
+    def element(self, value, how="__iter__"):
+        """One of the things a value holds. `how` is the method that Python would ask first."""
         if value and value[0] == "C" and value not in self._busy:      # x = [x[0]] leads back to itself
             _, kind, expr, path, scope = value
             self._busy.add(value)
             try:
                 return self.bound(path, scope, kind, expr)
+            finally:
+                self._busy.discard(value)
+        if value and value[0] in "Is" and value not in self._busy:
+            self._busy.add(value)
+            try:
+                for hook in sorted(self.rule(value[1]).each_hooks, key=lambda h: h != how):
+                    found = self.class_member(value[1], value[2], hook)
+                    if found and found[0] == "D":
+                        given = self.result(found)
+                        return self.element(given) if hook == "__iter__" else given
+                if self.rule(value[1]).pointers:
+                    found = self.class_member(value[1], value[2], "operator[]")
+                    return self.result(found) if found and found[0] == "D" else value if how == "__getitem__" else None
+                return self.field(value[1], value[2], "[]")          # a type that is a list of its own
             finally:
                 self._busy.discard(value)
         return None
@@ -412,8 +451,8 @@ class Linker:
         out, scope = [], i if self.rule(path).spaces else d.parent
         for expr in d.bases:
             if expr[0] == "g" and expr[1][-1] in WRAPPERS and expr[2] and expr[2][0]:
-                own = self.type_name(path, scope, expr[1])
-                expr = expr if own and own[0] == "D" else expr[2][0]          # type Shared = Arc<Foo>
+                own = self.defined_here(self.type_name(path, scope, expr[1]), expr[1][-1])
+                expr = expr if own else expr[2][0]                            # type Shared = Arc<Foo>
             value = self.type_name(path, scope, expr[1] if expr[0] == "g" else expr)
             if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind == "class" and (value[1], value[2]) != (path, i):
                 out.append((value[1], value[2]))
@@ -456,12 +495,19 @@ class Linker:
     # -- edges ----------------------------------------------------------------
     def callee(self, path, scope, expr):
         """(path, definition, confidence) for a call, "external", or None when it cannot be told."""
+        if expr[0] == "i" and expr[1] and self.rule(path).typed_by_brackets:
+            value = self.value(path, scope, expr[1])
+            expr = expr[1] if value and value[0] == "D" else expr
         if expr[0] == "a":
             owner = self.value(path, scope, expr[1])
+            value = self.member(owner, expr[2], call=True) if owner else None
+            if not value and expr[1] and expr[1][0] == "n":
+                owner, value = next(self.namesakes(path, scope, expr[1][1], expr[2]), (owner, None))
             if not owner:
                 return None
-            value = self.member(owner, expr[2], call=True)
             sure = owner[0] in "MPDsU"
+        elif expr[0] == "t":                         # node := node{}: only a type can stand here
+            value, owner, sure = self.type_name(path, scope, expr[1]), None, True
         else:
             value = self.called(path, scope, expr)
             owner, sure = None, expr[0] in "ng"

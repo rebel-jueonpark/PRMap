@@ -7,7 +7,7 @@ import tree_sitter_go
 from tree_sitter import Language, Parser, Query
 
 from ..facts import Facts, Import, one_line
-from .base import Reader, either
+from .base import Reader
 
 LANGUAGE = Language(tree_sitter_go.language())
 PARSER = Parser(LANGUAGE)
@@ -21,6 +21,7 @@ QUERY = Query(
     (short_var_declaration) @short
     [(var_spec) (const_spec)] @var
     (range_clause) @range
+    (receive_statement) @receive
     [(call_expression) (type_conversion_expression)] @call
     (composite_literal) @literal
     (selector_expression operand: (identifier)) @selector
@@ -37,7 +38,7 @@ def parse(path: str, src: bytes, keep: bool = False) -> Facts:
 
 class GoReader(Reader):
     LANG = "go"
-    ORDER = {"import": 0, "function": 1, "method": 1, "short": 2, "var": 2, "range": 2, "lambda": 3}
+    ORDER = {"import": 0, "function": 1, "method": 1, "short": 2, "var": 2, "range": 2, "receive": 2, "lambda": 3}
 
     # -- expressions ---------------------------------------------------------------------------
     def ex(self, node):
@@ -57,7 +58,8 @@ class GoReader(Reader):
             callee = self.ex(fn)
             return ("c", callee) if callee else None
         if kind in ("unary_expression", "parenthesized_expression", "slice_expression", "expression_list", "type_instantiation_expression"):
-            return self.ex(node.child_by_field_name("operand") or self.inner(node))
+            value = self.ex(node.child_by_field_name("operand") or self.inner(node))
+            return ("i", value) if value and kind == "unary_expression" and node.children[0].type == "<-" else value
         if kind in ("composite_literal", "type_assertion_expression"):
             typed = self.tx(node.child_by_field_name("type"))
             return ("t", typed) if typed else None
@@ -147,6 +149,8 @@ class GoReader(Reader):
             typed = self.tx(value)
             if typed and (spec.type == "type_alias" or typed[0] != "g"):
                 self.extend(d, typed, value)
+            elif typed and typed[1] in (("n", "[]"), ("n", "map")):               # type errorMsgs []*Error
+                self.attribute(index, "[]", "t", typed[2][-1], index)
         return index
 
     def extend(self, d, expr, node):
@@ -229,6 +233,12 @@ class GoReader(Reader):
             if names:
                 self.set(scope, self.text(names[-1]), "e", self.ex(node.child_by_field_name("right")))
 
+    def on_receive(self, node, scope):
+        """case x := <-queue"""
+        left = node.child_by_field_name("left")
+        if left is not None:
+            self.pairs(scope, left.named_children, [node.child_by_field_name("right")])
+
     # -- links ---------------------------------------------------------------------------------
     def on_import(self, node, scope):
         module = "".join(self.text(c) for c in node.child_by_field_name("path").named_children)
@@ -244,7 +254,7 @@ class GoReader(Reader):
     def on_call(self, node, scope):
         if node.type == "call_expression":
             fn = node.child_by_field_name("function")
-            if fn.type == "identifier" and self.text(fn) in ("new", "make", "len", "append", "cap", "copy", "delete", "panic", "print", "println", "close", "recover", "min", "max", "clear"):
+            if fn.type == "identifier" and self.text(fn) in ("new", "make"):
                 return
             callee = self.ex(fn)
         else:
@@ -257,7 +267,7 @@ class GoReader(Reader):
         typed = self.tx(node.child_by_field_name("type"))
         if typed and typed[0] == "g":
             typed = typed[1] if typed[1] not in (("n", "[]"), ("n", "map")) else None
-        self.call(node, scope, typed)
+        self.call(node, scope, typed and ("t", typed))
 
     def use(self, package, name, node):
         key = (self.text(package), self.text(name))

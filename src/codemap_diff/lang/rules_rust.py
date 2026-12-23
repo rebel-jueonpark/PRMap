@@ -4,7 +4,7 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
-from .rules import Rules, closeness, files_of
+from .rules import Rules, closeness, files_of, nearest
 
 try:
     import tomllib
@@ -51,9 +51,9 @@ class RustRules(Rules):
             if "package" in manifest:
                 self.crates[folder] = Crate(folder, manifest)
             shared[folder] = (manifest.get("workspace") or {}).get("dependencies") or {}
-        self.by_name = {}
-        for folder in sorted(self.crates, reverse=True):
-            self.by_name[self.crates[folder].package] = self.crates[folder]
+        self.by_name = defaultdict(list)                     # package -> folders
+        for folder in sorted(self.crates):
+            self.by_name[self.crates[folder].package].append(folder)
         for crate in self.crates.values():
             self.needs_of(crate, shared)
         self.home: dict[str, tuple[str, str | None, Crate | None]] = {}      # file -> (first file of its crate, parent module, crate)
@@ -107,7 +107,7 @@ class RustRules(Rules):
                     package = spec.get("package", name)
                     local = posixpath.normpath(posixpath.join(folder, spec["path"])) if spec.get("path") else None
                     if local not in self.crates:
-                        local = self.by_name[package].folder if package in self.by_name and (local or not spec.get("git")) else None
+                        local = nearest(self.by_name[package], crate.folder + "/")[0] if package in self.by_name and (local or not spec.get("git")) else None
                     crate.needs[name.replace("-", "_")] = (package, local)
 
     def roots(self, crate):

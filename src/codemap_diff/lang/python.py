@@ -30,6 +30,7 @@ QUERY = Query(
 )
 DOTTED = re.compile(r"[A-Za-z_][\w.]*\Z")
 # Wrappers whose first argument is the type that matters.
+COPIES = {"list", "tuple", "set", "frozenset", "sorted", "reversed", "iter"}
 UNWRAP = {"Optional", "Final", "ClassVar", "Annotated", "Required", "NotRequired", "ReadOnly", "Awaitable"}
 
 
@@ -68,9 +69,15 @@ class _Reader:
                 args = node.child_by_field_name("arguments")
                 first = args.named_children[0] if args and args.named_child_count else None
                 return ("t", self.tx(first)) if first else None
+            if callee[0] == "n" and callee[1] in COPIES:                    # list(xs) holds what xs holds
+                args = node.child_by_field_name("arguments")
+                same = self.ex(args.named_children[0]) if args and args.named_child_count else None
+                return same or ("c", callee)
             return ("c", callee)
         if kind == "subscript":
-            value = self.ex(node.child_by_field_name("value"))
+            value, index = self.ex(node.child_by_field_name("value")), node.child_by_field_name("subscript")
+            if index is not None and index.type == "slice":
+                return value
             return ("i", value) if value else None
         if kind in ("await", "parenthesized_expression"):
             for child in node.named_children:
@@ -174,6 +181,7 @@ class _Reader:
         hidden_end = 0                             # inside a class that is local to a function
         calls: dict[tuple, list[int]] = {}
         outside = []                               # byte ranges taken out of the file's own body
+        typed_only = []                            # under TYPE_CHECKING, where the other branch says what really runs
         for start, _, _, tag, node in items:
             while stack and stack[-1][0] <= start:
                 stack.pop()
@@ -203,7 +211,10 @@ class _Reader:
                 if scope == -1:
                     outside.append((node.start_byte, node.end_byte))
             elif tag == "assign":
-                self.assign(node, scope)
+                if any(a <= start < b for a, b in typing_ranges):
+                    typed_only.append((node, scope))
+                else:
+                    self.assign(node, scope)
             elif tag == "walrus":
                 self.bind(scope, node.child_by_field_name("name"), "v", self.ex(node.child_by_field_name("value")))
             elif tag == "for":
@@ -218,6 +229,8 @@ class _Reader:
                 for p in node.named_children:
                     if p.type == "identifier":
                         f.binds.setdefault((scope, self.text(p)), []).append(("?", None))
+        for node, scope in typed_only:
+            self.assign(node, scope)
         f.calls = [(scope, callee, tuple(lines[:20])) for (scope, callee), lines in calls.items()]
         if self.keep:
             f.body = digest(normal("\n" + self.without(0, len(src), outside, doc=root).decode("utf-8", "replace"), True))
@@ -402,15 +415,19 @@ class _Reader:
             self.bind(scope, left, "e", source)
             return
         kids = left.named_children
-        if source and source[0] == "c" and right.type == "call" and len(kids) == 2:
+        if source and source[0] == "c" and right.type == "call":
             fn = source[1]
             args = right.child_by_field_name("arguments")
             first = args.named_children[0] if args and args.named_child_count else None
-            if fn == ("n", "enumerate") and first:                          # for i, x in enumerate(xs)
+            if fn == ("n", "zip") and first and len(kids) <= args.named_child_count:        # for a, b in zip(xs, ys)
+                for target, given in zip(kids, args.named_children):
+                    self.loop_target(scope, target, self.ex(given))
+                return
+            if fn == ("n", "enumerate") and first and len(kids) == 2:       # for i, x in enumerate(xs)
                 self.bind(scope, kids[0], "?", None)
                 self.loop_target(scope, kids[1], self.ex(first))
                 return
-            if fn[0] == "a" and fn[2] == "items" and fn[1]:                 # for k, v in d.items()
+            if fn[0] == "a" and fn[2] == "items" and fn[1] and len(kids) == 2:              # for k, v in d.items()
                 self.bind(scope, kids[0], "?", None)
                 self.loop_target(scope, kids[1], fn[1])
                 return

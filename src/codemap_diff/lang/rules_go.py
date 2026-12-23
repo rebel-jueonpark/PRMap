@@ -5,20 +5,23 @@ import posixpath
 import re
 from collections import Counter, defaultdict
 
-from .rules import Rules, files_of
+from .rules import Rules, files_of, nearest
 
 MODULE = re.compile(rb"^module\s+\"?([^\s\"]+)", re.M)
+BUILTINS = frozenset("append cap clear close complex copy delete imag len max min panic print println real recover".split())
 
 
 class GoRules(Rules):
     lang = "go"
+    typed_by_brackets = True
 
     def prepare(self):
         linker = self.linker
-        self.modules = {}
+        modules = defaultdict(list)
         for p, data in linker.configs.items():
             if posixpath.basename(p) == "go.mod" and (m := MODULE.search(data)):
-                self.modules[m[1].decode()] = posixpath.dirname(p)
+                modules[m[1].decode()].append(posixpath.dirname(p))
+        self.modules = sorted(modules.items(), key=lambda item: (-len(item[0]), item[0]))
         self.names: dict[tuple[str, str], dict[str, str]] = defaultdict(dict)      # (folder, package) -> name -> file
         clauses = defaultdict(Counter)
         parts = defaultdict(list)
@@ -42,20 +45,23 @@ class GoRules(Rules):
         for path, f in linker.facts.items():                 # a package may be called differently than its folder
             if f.lang == "go":
                 for imp in f.imports:
-                    folder = self.folder(imp.module)
+                    folder = self.folder(path, imp.module)
                     real = self.package.get(folder) if folder is not None else None
                     if real and imp.alias and imp.alias != real and imp.alias == imp.module.rsplit("/", 1)[-1]:
                         linker.imported[path][(-1, real)].append(imp)
 
-    def folder(self, module):
+    def folder(self, path, module):
         """The folder of a package in this repository."""
-        for name in sorted(self.modules, key=len, reverse=True):
+        for name, folders in self.modules:
             if module == name or module.startswith(name + "/"):
-                return posixpath.join(self.modules[name], module[len(name) + 1:]).rstrip("/")
+                return posixpath.join(nearest(folders, path)[0], module[len(name) + 1:]).rstrip("/")
         return None
 
+    def outer_name(self, path, scope, name):
+        return self.linker.module_name(path, name) or (("X", name) if name in BUILTINS else None)
+
     def importing(self, path, imp, seen=None):
-        folder = self.folder(imp.module)
+        folder = self.folder(path, imp.module)
         if folder is None:
             return ("X", imp.module)
         return ("P", folder, "go") if folder in self.package else None
@@ -85,7 +91,7 @@ class GoRules(Rules):
 
     def external(self, path, imp):
         head = imp.module.split("/")
-        if "." not in head[0] or self.folder(imp.module) is not None:
+        if "." not in head[0] or self.folder(path, imp.module) is not None:
             return None
         return "/".join(head[:3] if head[0] in ("github.com", "gitlab.com", "bitbucket.org", "golang.org") else head[:2])
 
@@ -103,5 +109,5 @@ class GoRules(Rules):
         return self.linker.module_name(path, name) if path else None
 
     def missing(self, path, imp):
-        folder = self.folder(imp.module)
+        folder = self.folder(path, imp.module)
         return folder is not None and folder not in self.package

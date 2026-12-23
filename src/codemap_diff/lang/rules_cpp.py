@@ -19,6 +19,7 @@ class CppRules(Rules):
     implicit_this = True
     constructors = True
     spaces = True
+    pointers = True
     handed_on = frozenset("get lock value value_or load release begin end front back".split())
     call_hooks = ("operator()",)
 
@@ -39,6 +40,7 @@ class CppRules(Rules):
         self.variables = defaultdict(list)
         self.code = defaultdict(list)                        # (namespace, name) -> functions with their code
         self.known = set()                                   # every namespace
+        self.promises = defaultdict(set)                     # class name -> files that only say `class Name;`
         self.moved: dict[tuple[str, int], str] = {}          # definitions whose namespace is not written around them
         self.open_macros()
         for path, f in self.facts.items():
@@ -50,6 +52,9 @@ class CppRules(Rules):
             for scope, name in f.binds:
                 if scope < 0:
                     self.variables[name].append(path)
+            for kind, name, _ in f.uses:
+                if kind == "promise":
+                    self.promises[name].add(path)
         self.join_parts()
 
     def space(self, path, i) -> str:
@@ -178,7 +183,7 @@ class CppRules(Rules):
         near, name = self.near(path, space), self.means.get(name, name)
         options = self.index.get(name)
         if options:
-            found = self.pick(path, options, near)
+            found = self.pick(path, options, near) or self.promised(path, options, near, name)
             if found:
                 return found
         for s in near:
@@ -210,6 +215,15 @@ class CppRules(Rules):
                 best, rank = (p, i), key
         return ("D", *self.implementation(*best)) if best else None
 
+    def promised(self, path, options, near, name):
+        """A class that is only announced here (class Env;), when it is clear which one that is."""
+        if self.promises.get(name, frozenset()).isdisjoint(self.seen(path)):
+            return None
+        found = [(p, i) for p, i in options if self.facts[p].defs[i].kind == "class" and self.space(p, i) in near]
+        if len(found) > 1:
+            found = [(p, i) for p, i in found if is_header(p)]
+        return ("D", *found[0]) if len(found) == 1 else None
+
     def implementation(self, path, i):
         """From a declared function to its code."""
         d = self.facts[path].defs[i]
@@ -218,7 +232,8 @@ class CppRules(Rules):
         key = (path, i)
         if key not in self._code:
             stem = posixpath.basename(path).rsplit(".", 1)[0]
-            options = [(p, j) for p, j in self.code.get((self.space(path, i), d.name), ()) if p == path or path in self.seen(p)]
+            every = self.code.get((self.space(path, i), d.name), ())
+            options = [(p, j) for p, j in every if p == path or path in self.seen(p)] or (every if len(every) == 1 else ())
             self._code[key] = max(options, key=lambda o: (posixpath.basename(o[0]).rsplit(".", 1)[0] == stem, closeness(o[0], path), o[0])) if options else key
         return self._code[key]
 
@@ -228,7 +243,7 @@ class CppRules(Rules):
         if full in self.known:
             return ("P", full, "cpp", path)
         options = self.index.get(name)
-        found = self.pick(path, options, {space: 0}) if options else None
+        found = self.pick(path, options, {space: 0}) or self.promised(path, options, {space: 0}, name) if options else None
         return found or self.variable(path, name) or (("X", full) if space.split("::")[0] == "std" else None)
 
     # -- edges ---------------------------------------------------------------------------------

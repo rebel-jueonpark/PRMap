@@ -48,11 +48,14 @@ BLANK = [
     re.compile(rb"\)(?:\s*const)?\s*((?:\b" + CAPS + ARGS + rb"[ \t]*)+)(?=\s*(?:[{;]|override\b|final\b|const\b|noexcept\b|->|=[ \t]*(?:0|default|delete)))"),
     re.compile(rb"(?m)^[ \t]*(?:[A-Za-z_][\w:]*[ \t*&]+)?(" + CAPS + rb")(?=[ \t]+(?:[A-Za-z_]\w*[ \t]*(?:<[^;(){}\n]*>)?::)*([A-Za-z_]\w*)[ \t]*(?:<[^;(){}\n]*>)?::~?(?:\2|[a-z_]\w*)\()"),
     re.compile(rb"(?m)^[ \t]*(" + CAPS + rb")(?=[ \t]+(?:explicit[ \t]+)?\w+\((?:[^(){};]|\((?:[^(){};]|\([^(){};]*\))*\)|\{\})*\)(?:\s*noexcept(?:\([^()]*\))?)?\s*:\s*[A-Za-z_][\w:]*(?:<[^;(){}]*>)?\s*[({])"),
-    re.compile(rb"\w[ \t]+([A-Z][A-Z0-9_]*GUARDED_BY\([^()\n]*\))"),
+    re.compile(rb"\w[ \t]+([A-Z0-9_]*GUARDED_BY\([^()\n]*\))"),
     re.compile(rb'(?m)^[ \t]*[A-Z][A-Z0-9_]+\(([ \t]*"(?:[^"\\\n]|\\.)*"[^{};()\n]*)\)\s*\{'),       # TEST_CASE("name") {
     re.compile(rb"(<<<(?:[^>;]|>(?!>>))*>>>)"),                      # kernel<<<grid, block>>>(args)
 ]
 ALONE = re.compile(rb"(?m)^[ \t]*((?:[A-Z_]*(?:BEGIN|END|NAMESPACE)[A-Z0-9_]*|Q_OBJECT|Q_GADGET)(?:\([^()\n]*\))?)[ \t]*(?://[^\n]*)?\r?$")
+DIRECTIVE = re.compile(rb"(?m)^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b(?:\\\r?\n|[^\n])*")
+REMARK = re.compile(rb"//[^\n]*|/\*.*?\*/", re.S)
+UNFINISHED = re.compile(rb"(?:[,(=|&+?]|<<|\)\s*:|\breturn)$")         # an expression or a list that goes on
 OPENS = re.compile(r"^(?:inline\s+)?namespace\s+([\w:]+)\s*\{")
 CASTS = {"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "dyn_cast", "cast", "dyn_cast_or_null", "cast_or_null", "bit_cast", "down_cast"}
 MAKERS = CASTS | {"make_unique", "make_shared", "make_intrusive", "make_ref", "allocate_shared", "any_cast", "get_if"}
@@ -82,11 +85,31 @@ class CppReader(Reader):
                 if a < b:
                     out = out or bytearray(src)
                     out[a:b] = re.sub(rb"[^\n]", b" ", src[a:b])
+        for a, b in self.conditions(src):
+            out = out or bytearray(src)
+            out[a:b] = re.sub(rb"[^\n]", b" ", src[a:b])
         return src if out is None else bytes(out)
+
+    @staticmethod
+    def conditions(src: bytes):
+        """An #if in the middle of an expression would break the parsing of all that follows: only its first branch is read."""
+        stack = []
+        for m in DIRECTIVE.finditer(src):
+            if m[1].startswith(b"if"):
+                before = REMARK.sub(b" ", src[max(0, m.start() - 600): m.start()]).rstrip()
+                stack.append([UNFINISHED.search(before) is not None, m.span(), None])
+            elif stack and m[1] == b"endif":
+                inside, first, other = stack.pop()
+                if inside:
+                    yield first
+                    yield (m.start() if other is None else other), m.end()
+            elif stack and stack[-1][2] is None:
+                stack[-1][2] = m.start()
 
     def start(self, root):
         self.spaces: list[tuple[int, str]] = []                # namespaces around the current place: (end, name)
         self.types: dict[tuple[str, ...], int] = {}
+        self.promised: set[str] = set()                        # classes that are named without being defined here
 
     # -- expressions ---------------------------------------------------------------------------
     def segments(self, node) -> list[str] | None:
@@ -238,6 +261,9 @@ class CppReader(Reader):
     def on_class(self, node, scope):
         body, label = node.child_by_field_name("body"), node.child_by_field_name("name")
         if body is None:
+            if label is not None and label.type == "type_identifier" and self.text(label) not in self.promised:      # class Env;
+                self.promised.add(self.text(label))
+                self.f.uses.append(("promise", self.text(label), node.start_point[0] + 1))
             return None
         outer = self.wrapped(node)
         if label is None and outer.type == "type_definition":                     # typedef struct { .. } name;

@@ -12,11 +12,15 @@ class Rules:
     lang = ""
     class_scope_visible = False      # a method body sees its class's names without a receiver
     implicit_this = False
+    body_sees_members = False        # the body of a class, but not of its methods, sees what the class defines
     methods_apart = False            # methods have names of their own: a field or variable called the same does not hide them
     constructors = False             # a method named like its class is the constructor
     spaces = False                   # what a name means depends on the namespace around it
     handed_on: frozenset = frozenset()   # methods of wrappers that give what is inside: shared.lock()
     call_hooks: tuple[str, ...] = ()
+    each_hooks: tuple[str, ...] = ()     # methods that say what an object gives one by one
+    typed_by_brackets = False            # Box[int](x) makes a Box
+    pointers = False                     # p[3] is what p points to
 
     def __init__(self, linker):
         self.linker = linker
@@ -87,9 +91,24 @@ def closeness(a: str, b: str) -> int:
     return n
 
 
+def nearest(folders, path) -> list[str]:
+    """Orders the folders of packages that carry the same name, as copies among test data do.
+
+    First the one around the file that asks, then the closest, then the least hidden.
+    """
+    def rank(folder):
+        depth = folder.count("/") + bool(folder)
+        around = not folder or path.startswith(folder + "/")
+        return (not around, -depth if around else -closeness(folder, path), depth, folder)
+    return sorted(folders, key=rank)
+
+
 class PythonRules(Rules):
     lang = "python"
+    body_sees_members = True
     call_hooks = ("__call__", "forward")       # calling a torch module runs forward()
+    each_hooks = ("__iter__", "__getitem__")
+    typed_by_brackets = True
     STDLIB = frozenset(sys.stdlib_module_names)
 
     def prepare(self):
