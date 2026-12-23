@@ -4,21 +4,16 @@ from __future__ import annotations
 import functools
 import gc
 import os
-import re
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from . import lang
-from .facts import Facts
+from .facts import Facts, is_test
 from .link import Linker
 
 SCHEMA = "codemap.structure/1"
 MAX_BYTES = 2_000_000            # larger files are generated data far more often than code
 SKIP_DIRS = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".tox", ".mypy_cache", ".pytest_cache", ".idea"}
-TEST = re.compile(
-    r"(^|/)(tests?|__tests__|testing|testdata|spec|specs|e2e)/|(^|/)(test_[^/]*|conftest)\.py$|_test\.(py|go|cc|cpp|cxx)$|"
-    r"\.(test|spec)\.[cm]?[jt]sx?$|(Test|Tests|TestCase|IT)\.java$|(^|/)tests?\.rs$|(^|/)[^/]*(_unittest|_tests?)\.(cc|cpp|cu|rs)$"
-)
 
 
 def no_gc(work):
@@ -33,10 +28,6 @@ def no_gc(work):
             if was_on:
                 gc.enable()
     return quick
-
-
-def is_test(path: str) -> bool:
-    return bool(TEST.search(path))
 
 
 def parse_one(job: tuple[str, bytes, bool]) -> Facts | tuple[str, str]:
@@ -186,6 +177,7 @@ def build(facts: dict[str, Facts], files: list[str], skipped: dict[str, str], so
             if d.marks:
                 node["marks"] = list(d.marks)
             s.nodes[id_] = node
+    link_declarations(s, linker)
     link_imports(s, linker)
     link_bases(s, linker)
     link_calls(s, linker)
@@ -229,13 +221,25 @@ def link_imports(s, linker):
                 edge["lazy"] = True                  # only inside functions, so not while loading
 
 
+def link_declarations(s, linker):
+    """A function declared in a header, or ahead of its code: calls lead to the code, so this says which code that is."""
+    for path, f in s.facts.items():
+        for i, d in enumerate(f.defs):
+            if d.form == "declaration":
+                p, k = linker.code_of(path, i)
+                here, there = linker.ids[path][i], linker.ids[p][k]
+                if here != there:
+                    s.nodes[here]["definition"] = there
+
+
 def link_bases(s, linker):
     for path, f in s.facts.items():
-        ids = linker.ids[path]
+        ids, rule = linker.ids[path], linker.rule(path)
         for i, d in enumerate(f.defs):
             if d.kind == "class":
                 for p, k in linker.bases(path, i):
-                    add_edge(s, "inherit", ids[i], linker.ids[p][k], d.line)
+                    if rule.needed(path, p):
+                        add_edge(s, "inherit", ids[i], linker.ids[p][k], d.line)
 
 
 def link_calls(s, linker):

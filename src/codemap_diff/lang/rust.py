@@ -332,9 +332,10 @@ class RustReader(Reader):
 
     def on_template(self, node, scope):
         """macro_rules!"""
-        if self.sealed(scope):
-            return
         name = self.text(node.child_by_field_name("name")) + "!"
+        if self.sealed(scope):
+            self.set(scope, name, "?", None)
+            return
         outer, marks = self.attributes(node)
         index = self.define(node, name, "function", scope, outer=outer, marks=marks, sig=f"macro_rules! {name[:-1]}", form="macro")
         self.bodies[index].append((node.start_byte, node.end_byte))
@@ -454,18 +455,18 @@ class RustReader(Reader):
         self.skip_path = node.end_byte
         names = self.segments(node)
         if names and len(names) > 1:
-            self.inline.append((scope, names, node.start_point[0] + 1))
+            self.inline.append((scope, names, node.start_point[0] + 1, False))
 
     def finish(self, root):
         """Paths written out in the code count as imports, unless a use declaration already brings their first name in."""
         given = {imp.alias for imp in self.f.imports if imp.alias and not imp.module.startswith(MODULE)}
         seen = set()
-        for scope, names, line in self.inline:
+        for scope, names, line, guess in self.inline:
             head = names[0]
             if head[:1].isupper() or head in given or head in ("std", "core", "alloc") or (scope, *names) in seen:
                 continue
             seen.add((scope, *names))
-            self.f.imports.append(Import(scope, "::".join(names[:-1]), names[-1], None, 0, line))
+            self.f.imports.append(Import(scope, "::".join(names[:-1]), names[-1], None, int(guess), line))
 
     def on_call(self, node, scope):
         self.here = scope
@@ -482,32 +483,50 @@ class RustReader(Reader):
 
     def on_macro(self, node, scope):
         self.here = scope
-        name = self.segments(node.child_by_field_name("macro"))
-        if name and not (len(name) == 1 and name[0] in STD_MACROS):
-            self.call(node, scope, ("n", name[-1] + "!"))
+        names = self.segments(node.child_by_field_name("macro"))
+        if names and not (len(names) == 1 and names[0] in STD_MACROS):
+            self.call(node, scope, self.path([*names[:-1], names[-1] + "!"]))
         for part in node.children:
             if part.type == "token_tree":
                 self.tokens(part, scope)
 
     def tokens(self, tree, scope):
         """What a macro is given is not parsed, but calls in it can still be told from the order of the words."""
-        expr, joint, angles = None, False, 0
+        expr, names, joint, angles = None, [], "", 0                              # names: the path that expr is, while it is no more than one
+
+        def end():
+            if len(names) > 1:
+                self.inline.append((scope, names, line, True))
+
+        line = tree.start_point[0] + 1
         for c in tree.children:
             kind = c.type
-            if angles or joint and kind == "<":                                  # Vec::<u8>::new()
+            if angles or joint == "::" and kind == "<":                          # Vec::<u8>::new()
                 angles += (kind == "<") - (kind == ">") - 2 * (kind == ">>")
                 continue
             if kind in ("identifier", "self", "crate", "super"):
-                expr, joint = ("a", expr, self.text(c)) if joint else ("n", self.text(c)), False
-            elif kind in (".", "::"):
-                joint = True
-            elif kind == "token_tree":
-                if expr and c.children[0].type == "(" and expr[-1] not in PRELUDE:
-                    self.call(c, scope, expr)
-                    expr = ("c", expr)
+                word = self.text(c)
+                if joint == "." or joint and expr and not names:
+                    end()
+                    expr, names = ("a", expr, word), []
                 else:
-                    expr = None
+                    names = [*names, word] if joint else [word]
+                    expr, line = self.path(names), c.start_point[0] + 1
+                joint = ""
+            elif kind == "::" or kind == "." and expr:
+                joint = kind
+            elif kind == "!" and names and not joint and names[-1] not in STD_MACROS:          # one macro in another
+                end()
+                expr, names = self.path([*names[:-1], names[-1] + "!"]), []
+            elif kind == "token_tree":
+                end()
+                bang = expr is not None and str(expr[-1]).endswith("!")
+                called = expr and (bang or c.children[0].type == "(" and expr[-1] not in PRELUDE)
+                if called:
+                    self.call(c, scope, expr)
+                expr, names, joint = ("c", expr) if called and not bang else None, [], ""
                 self.tokens(c, scope)
-                joint = False
             elif kind != "?":
-                expr, joint = None, False
+                end()
+                expr, names, joint = None, [], ""
+        end()

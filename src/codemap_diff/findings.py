@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 
 from .calls import calls_on, fits
-from .extract import is_test
+from .facts import is_test
 
 
 def find_all(c, sources: dict[str, bytes], components: list[dict], edges: list[dict]) -> list[dict]:

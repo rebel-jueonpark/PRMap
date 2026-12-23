@@ -55,7 +55,7 @@ class JavaRules(Rules):
         if value:
             return value
         if imp.star and imp.module in self.packages:
-            return ("P", imp.module, "java")
+            return ("P", imp.module, "java", path)
         return None if self.owned(imp.module) else ("X", full)
 
     def owned(self, module):
@@ -69,12 +69,12 @@ class JavaRules(Rules):
 
     def beyond(self, path, name, seen=None):
         value = self.type(path, self.linker.facts[path].package, name)
-        return value or (("P", name, "java") if name in self.packages and name else None)
+        return value or (("P", name, "java", path) if name in self.packages and name else None)
 
     def package_member(self, value, name):
-        found = self.type("", value[1], name)
-        inner = f"{value[1]}.{name}"
-        return found or (("P", inner, "java") if inner in self.packages else None)
+        _, package, _, path = value
+        inner = f"{package}.{name}"
+        return self.type(path, package, name) or (("P", inner, "java", path) if inner in self.packages else None)
 
     def target_files(self, path, imp):
         if imp.star:

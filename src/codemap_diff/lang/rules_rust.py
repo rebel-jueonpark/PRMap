@@ -4,7 +4,7 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
-from .rules import Rules, closeness, files_of, nearest
+from .rules import UNKNOWN, Rules, closeness, files_of, nearest
 
 try:
     import tomllib
@@ -74,11 +74,17 @@ class RustRules(Rules):
             while up and name not in memo and len(name) < 60:
                 memo[(path, name)] = ("M", up)
                 up, name = self.home[up][1] if up in self.home else None, name + "super::"
-        self.macros = defaultdict(list)
+        self.macros = defaultdict(list)                      # (package folder, name) -> macros
+        self.exported = defaultdict(list)                    # the ones that other crates may use
         for path, f in self.facts.items():
+            folder = self.folder(path)
             for i, d in enumerate(f.defs):
                 if d.form == "macro":
-                    self.macros[d.name].append((path, i))
+                    self.macros[(folder, d.name)].append((path, i))
+                    if any("macro_export" in m for m in d.marks):
+                        self.exported[(folder, d.name)].append((path, i))
+                elif d.kind == "function" and any(m.startswith("#[proc_macro]") for m in d.marks):
+                    self.exported[(folder, d.name + "!")].append((path, i))
         self.join_parts()
 
     def join_parts(self):
@@ -235,13 +241,67 @@ class RustRules(Rules):
             child = self.children.get((path, imp.scope, imp.name))
             return ("M", child) if child else None
         names = [n for n in imp.module.split("::") if n]
-        return self.follow(path, imp.scope, names if imp.star else [*names, imp.name], seen)
+        if imp.star:
+            return self.follow(path, imp.scope, names, seen)
+        value = self.follow(path, imp.scope, [*names, imp.name], seen)
+        return value if value and value != UNKNOWN else self.follow(path, imp.scope, [*names, imp.name + "!"], seen) or value
+
+    def outer_name(self, path, scope, name):
+        return self.macro(path, scope, name) if name.endswith("!") else self.linker.module_name(path, name)
 
     def beyond(self, path, name, seen=None):
-        if name.endswith("!"):
-            found = self.macros.get(name)
-            return ("D", *max(found, key=lambda d: (closeness(d[0], path), d[0]))) if found else None
-        return self.crate_named(path, name)
+        if not name.endswith("!"):
+            return self.crate_named(path, name)
+        for imp in self.linker.imported[path].get((-1, name[:-1]), ()):              # pub(crate) use name;
+            value = self.handed(path, imp, name, seen)
+            if value:
+                return value
+        root, _, crate = self.home.get(path, (None, None, None))
+        return self.best(self.exported.get((crate.folder, name)), path) if crate and path in (root, crate.lib) else None
+
+    # -- macros: they have names of their own, and `macro_rules!` ones do not follow the rules of modules --------------
+    def folder(self, path):
+        crate = self.home[path][2]
+        return crate.folder if crate else None
+
+    def handed(self, path, imp, name, seen=None):
+        """The macro that a `use` brings in, if it does bring one."""
+        names = [n for n in imp.module.split("::") if n]
+        return self.follow(path, imp.scope, [*names, imp.name + "!"], seen) if imp.name and not imp.star else None
+
+    def macro(self, path, scope, name):
+        """name!() without a path: from this file, a `use`, this package, or a crate that hands all of its macros on."""
+        linker, defs = self.linker, self.facts[path].defs
+        if name in linker.top[path]:
+            return ("D", path, linker.top[path][name])
+        while True:
+            for imp in linker.imported[path].get((scope, name[:-1]), ()):
+                value = self.handed(path, imp, name)
+                if value:
+                    return value
+            if scope < 0:
+                break
+            scope = defs[scope].parent
+        value = self.best(self.macros.get((self.folder(path), name)), path)
+        if value:
+            return value
+        root = self.home[path][0]
+        for imp in self.facts[root].imports:                                         # #[macro_use] extern crate x;
+            other = self.crate_named(root, imp.name) if not imp.module and imp.name else None
+            value = self.beyond(other[1], name) if other and other[0] == "M" else None
+            if value:
+                return value
+        return linker.module_name(path, name)
+
+    def best(self, found, path):
+        """Of several macros with one name: from a module around this one, or else the closest."""
+        if not found:
+            return None
+        around, up = set(), path
+        while up and up not in around:
+            around.add(up)
+            up = self.home[up][1] if up in self.home else None
+        return ("D", *max(found, key=lambda d: (d[0] in around, closeness(d[0], path), d[0])))
 
     def target_files(self, path, imp):
         if imp.module == "mod" or imp.module.startswith("mod "):
@@ -282,4 +342,4 @@ class RustRules(Rules):
         if imp.module == "mod" or imp.module.startswith("mod "):
             return (path, imp.scope, imp.name) not in self.children
         head = imp.module.split("::")[0]
-        return head in ("crate", "self", "super") and self.importing(path, imp) is None
+        return head in ("crate", "self", "super") and not imp.level and self.importing(path, imp) is None

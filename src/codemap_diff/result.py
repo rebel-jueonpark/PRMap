@@ -11,7 +11,8 @@ from collections import Counter, defaultdict
 
 from .compare import SCHEMA, Comparison, bases_of
 from .components import Partition
-from .extract import is_test, no_gc
+from .extract import no_gc
+from .facts import is_test
 from .findings import find_all
 from .headline import headline
 from .source import Change

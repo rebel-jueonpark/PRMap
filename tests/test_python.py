@@ -102,8 +102,23 @@ def test_doc_is_the_first_paragraph_on_one_line():
 
             More about it.
             """
+
+        def g(name):
+            """Returns the one that is registered as
+            :attr:`name`, see
+            :py:func:`f`.
+
+            :param name: what to look for
+            """
+
+        def h(name):
+            """
+            Looks it up.
+            :param name: what to look for
+            """
     '''})
-    assert s.nodes["a.py::f"]["doc"] == "Takes the first of them."
+    assert [s.nodes[f"a.py::{name}"]["doc"] for name in "fgh"] == [
+        "Takes the first of them.", "Returns the one that is registered as :attr:`name`, see :py:func:`f`.", "Looks it up."]
 
 
 def test_broken_files_are_read_as_far_as_possible():

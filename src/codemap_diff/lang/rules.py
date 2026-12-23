@@ -40,6 +40,10 @@ class Rules:
         """Top-level names visible without an import: same package, included headers."""
         return None
 
+    def type_beside(self, path, scope, value):
+        """The type that has the name of this function, in a language where both may exist."""
+        return None
+
     def package_member(self, value, name):
         return None
 
@@ -51,6 +55,10 @@ class Rules:
         """Files an import depends on, for the import edge."""
         value = self.importing(path, imp)
         return files_of(value)
+
+    def needed(self, path, target) -> bool:
+        """Whether a type needs the file its base stands in. `typedef struct x x_t` does well without it."""
+        return True
 
     def external(self, path, imp):
         """The outside package an import needs, or None (standard library, or inside the repository)."""

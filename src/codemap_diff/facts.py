@@ -86,9 +86,19 @@ class Facts:
     uses: list[tuple] = field(default_factory=list)  # (package name, member, line), where imports name whole packages
 
 
+TEST = re.compile(
+    r"(^|/)(tests?|__tests__|testing|testdata|spec|specs|e2e)/|(^|/)(test_[^/]*|conftest)\.py$|_test\.(py|go|cc|cpp|cxx)$|"
+    r"\.(test|spec)\.[cm]?[jt]sx?$|(Test|Tests|TestCase|IT)\.java$|(^|/)tests?\.rs$|(^|/)[^/]*(_unittest|_tests?)\.(cc|cpp|cu|rs)$"
+)
+
+
+def is_test(path: str) -> bool:
+    return bool(TEST.search(path))
+
+
 SECTION = re.compile(
     r"^((args|arguments|parameters|params|returns?|raises|throws|yields|examples?|notes?|attributes|usage|see also|warnings?)\s*:?$|"
-    r":\w+|[@\\](param|returns?|throws|brief\b(?!.)|see|since|example|code)|>>>|```|~~~|[-=~*#]{3,}|[-*•]\s|\d+[.)]\s|\.\. )", re.I
+    r":(?!(?:[\w+-]+:)+`)\w+|[@\\](param|returns?|throws|brief\b(?!.)|see|since|example|code)|>>>|```|~~~|[-=~*#]{3,}|[-*•]\s|\d+[.)]\s|\.\. )", re.I
 )
 
 

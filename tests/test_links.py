@@ -198,3 +198,210 @@ def test_one_name_for_several_variables():
         }
     '''})
     assert links(s) == {"a.cpp::show -> a.cpp::Json.dump", "a.cpp::show -> a.cpp::Message.render"}
+
+
+def test_rust_macros_come_from_a_use_the_same_package_or_an_export():
+    s = read({
+        "Cargo.toml": '[workspace]\nmembers = ["glob", "tool", "log2"]\n',
+        "glob/Cargo.toml": '[package]\nname = "glob"\n[dependencies]\nlog = "0.4"\n',
+        "glob/src/lib.rs": '''
+            macro_rules! debug { ($($t:tt)*) => {}; }
+            pub mod walk;
+            pub fn build() { debug!("x"); }
+        ''',
+        "glob/src/walk.rs": '''
+            pub fn step(n: usize) { debug!("{}", crate::walk::next(n)); log::debug!("not ours"); }
+            pub fn next(n: usize) -> usize { n }
+        ''',
+        "log2/Cargo.toml": '[package]\nname = "log2"\n',
+        "log2/src/lib.rs": '''
+            #[macro_export]
+            macro_rules! note { ($($t:tt)*) => {}; }
+            macro_rules! inner { () => {}; }
+        ''',
+        "tool/Cargo.toml": '[package]\nname = "tool"\n[dependencies]\nglob = { path = "../glob" }\nlog2 = { path = "../log2" }\nlog = "0.4"\n',
+        "tool/src/main.rs": '''
+            use log::debug;
+            use log2::note;
+
+            fn main() {
+                debug!("the one of log");
+                note!("{}", vec![size(self::helper(2))].len());
+                log2::note!("again");
+                inner!();
+            }
+            fn size(n: usize) -> usize { n }
+            fn helper(n: usize) -> usize { gone::x!(crate::nothing::here); n }
+        ''',
+    })
+    lib, main = "glob/src/lib.rs", "tool/src/main.rs"
+    assert links(s) == {
+        f"{lib}::build -> {lib}::debug!", f"glob/src/walk.rs::step -> {lib}::debug!", "glob/src/walk.rs::step -> glob/src/walk.rs::next",
+        f"{main}::main -> log2/src/lib.rs::note!", f"{main}::main -> {main}::size", f"{main}::main -> {main}::helper",
+    }
+    assert not s.missing                                                         # what a macro is given may be anything
+
+
+def test_java_copies_of_a_package():
+    files = {"base/Text.java": "package a.base;\npublic class Text { public static int size() { return 1; } }\n",
+             "use/User.java": "package a.use;\nimport a.base.*;\npublic class User { int go() { return Text.size() + a.base.Text.size(); } }\n"}
+    s = read({f"{root}/src/a/{p}": text for root in ("android", "jre") for p, text in files.items()})
+    assert links(s) == {f"{root}/src/a/use/User.java::User.go -> {root}/src/a/base/Text.java::Text.size" for root in ("android", "jre")}
+
+
+def test_functions_that_one_c_file_keeps_to_itself():
+    dict_c = '''
+        #include "dict.h"
+        static int hash(int n) { return n; }
+        static int dictFind(int n) { return hash(n); }
+    '''
+    s = read({
+        "src/dict.h": "int dictFind(int n);\nint dictSize(void);\n",
+        "src/dict.c": '#include "dict.h"\nint dictFind(int n) { return n; }\nint dictSize(void) { return 0; }\n',
+        "src/server.c": '#include "dict.h"\nint main(void) { return dictFind(1) + dictSize(); }\n',
+        "deps/client/dict.h": "static int dictFind(int n);\n",
+        "deps/client/dict.c": dict_c,
+        "deps/client/async.c": '#include "dict.c"\nint later(void) { return dictFind(2) + hash(3); }\n',
+        "a.cc": '#include "util.h"\nnamespace { int twice(int n) { return n; } }\nint a() { return twice(1); }\n',
+        "b.cc": '#include "util.h"\nint b() { return twice(1); }\n',
+        "util.h": "int twice(int n);\n",
+        "util.cc": '#include "util.h"\nint twice(int n) { return 2 * n; }\n',
+    })
+    client = "deps/client/dict.c"
+    assert links(s) == {
+        "src/server.c::main -> src/dict.c::dictFind", "src/server.c::main -> src/dict.c::dictSize", f"{client}::dictFind -> {client}::hash",
+        f"deps/client/async.c::later -> {client}::dictFind", f"deps/client/async.c::later -> {client}::hash",
+        "a.cc::a -> a.cc::twice", "b.cc::b -> util.cc::twice",
+    }
+    assert {i: n["definition"] for i, n in s.nodes.items() if "definition" in n} == {
+        "src/dict.h::dictFind": "src/dict.c::dictFind", "src/dict.h::dictSize": "src/dict.c::dictSize",
+        "deps/client/dict.h::dictFind": f"{client}::dictFind", "util.h::twice": "util.cc::twice",
+    }
+
+
+def includes(files, path):
+    return {x.split(" -> ")[1] for x in links(read(files), "import") if x.startswith(path + " -> ")}
+
+
+def test_an_include_means_the_header_that_the_compiler_would_find():
+    files = {
+        # common/ is searched, as only it can answer "sampling.h"
+        "common/common.h": "", "common/sampling.h": "", "common/log.h": "",
+        "tests/backend/common.h": "", "tests/backend/main.cpp": '#include "common.h"\n',
+        "tests/chat.cpp": '#include "common.h"\n#include "sampling.h"\n',
+        "tools/run/run.cpp": '#include "common.h"\n#include "log.h"\n#include "sampling.h"\n',
+        # a library that came along keeps to its own files
+        "vendor/zip/include/log.h": "", "vendor/zip/include/zip.h": "", "vendor/zip/zip.c": '#include <zip.h>\n#include "log.h"\n#include <config.h>\n',
+        "src/config.h": "", "src/tool.c": '#include "config.h"\n#include <stdio.h>\n',
+        # beside a file is where "x.h" looks, not <x.h>
+        "io/poll.h": "", "io/poll.c": '#include "poll.h"\n', "io/other.c": "#include <poll.h>\n",
+    }
+    assert includes(files, "tests/chat.cpp") == {"common/common.h", "common/sampling.h"}
+    assert includes(files, "tests/backend/main.cpp") == {"tests/backend/common.h"}
+    assert includes(files, "tools/run/run.cpp") == {"common/common.h", "common/sampling.h", "common/log.h"}
+    assert includes(files, "vendor/zip/zip.c") == {"vendor/zip/include/zip.h", "vendor/zip/include/log.h"}
+    assert includes(files, "src/tool.c") == {"src/config.h"}
+    assert includes(files, "io/poll.c") == {"io/poll.h"} and includes(files, "io/other.c") == set()
+
+
+def test_a_type_that_is_only_announced_does_not_need_its_file():
+    files = {
+        "api.h": "typedef struct model_s model_t;\nmodel_t *load(void);\nint size(model_t *m);\n",
+        "model.c": '#include "api.h"\nstruct model_s { int n; };\nstatic struct model_s one;\nmodel_t *load(void) { return &one; }\nint size(model_t *m) { return m->n; }\n',
+        "main.c": '#include "api.h"\nint main(void) { return size(load()); }\n',
+        "shape.h": "struct shape_s { int n; };\n", "alias.h": '#include "shape.h"\ntypedef struct shape_s shape_t;\n',
+    }
+    s = read(files)
+    assert links(s, "inherit") == {"alias.h::shape_t -> shape.h::shape_s"}
+    assert links(s) == {"main.c::main -> model.c::load", "main.c::main -> model.c::size"}
+
+
+def test_namespaces_survive_an_if_that_breaks_the_syntax():
+    s = read({
+        "net.h": "namespace net {\nint open(int n);\nnamespace tls { int start(); }\n}\n",
+        "net.cpp": '''
+            #include "net.h"
+            namespace net {
+            #if defined(WIN)
+            namespace detail { int step(int n) { return n - 1; } }
+            #else
+            namespace detail { int step(int n) { return n; } }
+            #endif
+            int open(int n) {
+            #ifdef FAST
+              if (n > 1) {
+            #else
+              if (n > 2) {
+            #endif
+                return detail::step(n);
+              }
+              return tls::start();
+            }
+            namespace tls { int start() { const char* open = "}{"; return '{' + 1; } }  // }
+            }
+            int outside() { return net::open(1); }
+        ''',
+    })
+    assert s.nodes["net.h::open"]["definition"] == "net.cpp::open" and s.nodes["net.h::start"]["definition"] == "net.cpp::start"
+    assert "net.cpp::outside -> net.cpp::open" in links(s)
+
+
+def test_cpp_macros_that_stand_where_the_grammar_expects_none():
+    s = read({
+        "k.cu": '''
+            #define CHECK_IT(x) use(x)
+            int use(int n);
+            int limit(int n) { return n; }
+            template<int A, int B>
+            __launch_bounds__(limit(A), limit(B))
+            static __global__ void attention(float* x) { }
+
+            class Pool {
+             public:
+              Pool(int n) noexcept LOCKS_EXCLUDED(mu) : n_(n) { }
+              int size() const EXCLUSIVE_LOCKS_REQUIRED(mu) { return n_; }
+              int n_;
+            };
+            int run(int n) {
+              if (n > 1) CHECK_IT(n);
+              return (int) CHECK_IT(n);
+            }
+            // tidy up (as before)
+            TEST_CASE("one (or two)",
+                      "[pool][size]") {
+              Pool pool(1);
+              pool.size();
+            }
+        ''',
+    })
+    assert {n["name"] for n in s.nodes.values() if n["kind"] == "function"} == {
+        "CHECK_IT", "use", "limit", "attention", "run", 'TEST_CASE("one (or two)", "[pool][size]")'}
+    assert "k.cu::run -> k.cu::CHECK_IT" in links(s) and 'k.cu::TEST_CASE("one (or two)", "[pool][size]") -> k.cu::Pool.size' in links(s)
+
+
+def test_cpp_a_function_may_be_called_like_a_type():
+    s = read({
+        "device.h": """
+            enum device_type { DEVICE_CPU, DEVICE_NPU };
+            enum device_type device_type(int device);
+            struct stat { int size; };
+            int stat(const char *path, struct stat *out);
+        """,
+        "device.cpp": """
+            #include "device.h"
+            enum device_type device_type(int device) { return DEVICE_NPU; }
+            int stat(const char *path, struct stat *out) { return 0; }
+        """,
+        "main.cpp": """
+            #include "device.h"
+            struct Watch : stat { int n; };
+            int main() {
+              struct stat found;
+              auto *copy = new struct stat();
+              stat("a", &found);
+              return device_type(1);
+            }
+        """,
+    })
+    assert links(s) == {"main.cpp::main -> device.cpp::stat", "main.cpp::main -> device.cpp::device_type", "main.cpp::main -> device.h::stat"}
+    assert links(s, "inherit") == {"main.cpp::Watch -> device.h::stat"}

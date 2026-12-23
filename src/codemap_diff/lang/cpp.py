@@ -9,6 +9,7 @@ from tree_sitter import Language, Parser, Query
 
 from ..facts import Facts, Import, one_line
 from .base import OPENING, Reader, either, path_of
+from .cpp_text import ALONE, BRACES, parse_closed, prepared
 
 BOTH = """
     (preproc_include) @include
@@ -37,25 +38,6 @@ CPP_ONLY = """
 C, CPP = Language(tree_sitter_c.language()), Language(tree_sitter_cpp.language())
 GRAMMARS = {"c": (Parser(C), Query(C, BOTH)), "cpp": (Parser(CPP), Query(CPP, BOTH + CPP_ONLY))}
 
-# Macros are not expanded, so words that only make sense after expansion are blanked out before parsing.
-# Lengths stay the same: every position still points at the original text.
-CAPS = rb"[A-Z][A-Z0-9_]{2,}"
-ARGS = rb"(?:[ \t]*\((?:[^()\n]|\([^()\n]*\))*\))?"
-BLANK = [
-    re.compile(rb"(?<![\w])(__(?:global|device|host|forceinline|shared|constant|managed|noinline|restrict)__|__launch_bounds__\([^()\n]*\)|__forceinline|__restrict)(?!\w)"),
-    re.compile(rb"\b(?:class|struct|union|enum(?:[ \t]+(?:class|struct))?)((?:[ \t]+" + CAPS + ARGS + rb")+)(?=\s+[A-Za-z_][\w:]*(?:[ \t]*<[^;{}\n]*>)?\s*(?:final\b\s*)?[:{])"),
-    re.compile(rb"(?m)^[ \t]*(?:(?:static|inline|extern|constexpr|virtual|explicit|friend)[ \t]+)*(" + CAPS + ARGS + rb"(?:[ \t]+" + CAPS + ARGS + rb")*)(?=[ \t]+(?:[A-Za-z_][\w:]*(?:<[^;(){}\n]*>)?[ \t*&]+)+~?[A-Za-z_][\w:~]*[ \t]*\()"),
-    re.compile(rb"\)(?:\s*const)?\s*((?:\b" + CAPS + ARGS + rb"[ \t]*)+)(?=\s*(?:[{;]|override\b|final\b|const\b|noexcept\b|->|=[ \t]*(?:0|default|delete)))"),
-    re.compile(rb"(?m)^[ \t]*(?:[A-Za-z_][\w:]*[ \t*&]+)?(" + CAPS + rb")(?=[ \t]+(?:[A-Za-z_]\w*[ \t]*(?:<[^;(){}\n]*>)?::)*([A-Za-z_]\w*)[ \t]*(?:<[^;(){}\n]*>)?::~?(?:\2|[a-z_]\w*)\()"),
-    re.compile(rb"(?m)^[ \t]*(" + CAPS + rb")(?=[ \t]+(?:explicit[ \t]+)?\w+\((?:[^(){};]|\((?:[^(){};]|\([^(){};]*\))*\)|\{\})*\)(?:\s*noexcept(?:\([^()]*\))?)?\s*:\s*[A-Za-z_][\w:]*(?:<[^;(){}]*>)?\s*[({])"),
-    re.compile(rb"\w[ \t]+([A-Z0-9_]*GUARDED_BY\([^()\n]*\))"),
-    re.compile(rb'(?m)^[ \t]*[A-Z][A-Z0-9_]+\(([ \t]*"(?:[^"\\\n]|\\.)*"[^{};()\n]*)\)\s*\{'),       # TEST_CASE("name") {
-    re.compile(rb"(<<<(?:[^>;]|>(?!>>))*>>>)"),                      # kernel<<<grid, block>>>(args)
-]
-ALONE = re.compile(rb"(?m)^[ \t]*((?:[A-Z_]*(?:BEGIN|END|NAMESPACE)[A-Z0-9_]*|Q_OBJECT|Q_GADGET)(?:\([^()\n]*\))?)[ \t]*(?://[^\n]*)?\r?$")
-DIRECTIVE = re.compile(rb"(?m)^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|elifdef|elifndef|else|endif)\b(?:\\\r?\n|[^\n])*")
-REMARK = re.compile(rb"//[^\n]*|/\*.*?\*/", re.S)
-UNFINISHED = re.compile(rb"(?:[,(=|&+?]|<<|\)\s*:|\breturn)$")         # an expression or a list that goes on
 OPENS = re.compile(r"^(?:inline\s+)?namespace\s+([\w:]+)\s*\{")
 CASTS = {"static_cast", "dynamic_cast", "reinterpret_cast", "const_cast", "dyn_cast", "cast", "dyn_cast_or_null", "cast_or_null", "bit_cast", "down_cast"}
 MAKERS = CASTS | {"make_unique", "make_shared", "make_intrusive", "make_ref", "allocate_shared", "any_cast", "get_if"}
@@ -73,43 +55,17 @@ class CppReader(Reader):
     LANG = "cpp"
     ORDER = {"namespace": 0, "alias": 1, "class": 2, "function": 1, "field": 2, "declaration": 2, "range": 2, "lambda": 3}
 
-    def prepared(self, src: bytes) -> bytes:
-        out = None
-        for m in ALONE.finditer(src):                                             # FOO_BEGIN_NAMESPACE on a line of its own
-            out = out or bytearray(src)
-            out[m.start(1):m.end(1)] = b" " * (m.end(1) - m.start(1))
-            self.f.uses.append(("opened by", m[1].decode(), src.count(b"\n", 0, m.start(1)) + 1))
-        for pattern in BLANK:
-            for m in pattern.finditer(src if out is None else bytes(out)):
-                a, b = m.span(1)
-                if a < b:
-                    out = out or bytearray(src)
-                    out[a:b] = re.sub(rb"[^\n]", b" ", src[a:b])
-        for a, b in self.conditions(src):
-            out = out or bytearray(src)
-            out[a:b] = re.sub(rb"[^\n]", b" ", src[a:b])
-        return src if out is None else bytes(out)
-
-    @staticmethod
-    def conditions(src: bytes):
-        """An #if in the middle of an expression would break the parsing of all that follows: only its first branch is read."""
-        stack = []
-        for m in DIRECTIVE.finditer(src):
-            if m[1].startswith(b"if"):
-                before = REMARK.sub(b" ", src[max(0, m.start() - 600): m.start()]).rstrip()
-                stack.append([UNFINISHED.search(before) is not None, m.span(), None])
-            elif stack and m[1] == b"endif":
-                inside, first, other = stack.pop()
-                if inside:
-                    yield first
-                    yield (m.start() if other is None else other), m.end()
-            elif stack and stack[-1][2] is None:
-                stack[-1][2] = m.start()
+    def syntax_tree(self, parser: Parser):
+        for m in ALONE.finditer(self.src):
+            self.f.uses.append(("opened by", m[1].decode(), self.src.count(b"\n", 0, m.start(1)) + 1))
+        root, self.f.error = parse_closed(parser, prepared(self.src, self.f.path.endswith(".c")))
+        return root
 
     def start(self, root):
-        self.spaces: list[tuple[int, str]] = []                # namespaces around the current place: (end, name)
+        self.spaces: list[tuple[int, int, str | None]] = []    # namespaces around the current place: (start, end, name), None without a name
+        self.counted = root.has_error and self.count_spaces(root)
         self.types: dict[tuple[str, ...], int] = {}
-        self.promised: set[str] = set()                        # classes that are named without being defined here
+        self.promised: set[tuple[str, str]] = set()            # classes that are named without being defined here
 
     # -- expressions ---------------------------------------------------------------------------
     def segments(self, node) -> list[str] | None:
@@ -121,6 +77,8 @@ class CppReader(Reader):
             return [self.text(node)]
         if kind == "qualified_identifier":
             scope, name = node.child_by_field_name("scope"), self.segments(node.child_by_field_name("name"))
+            if any(c.is_missing for c in node.children):                          # void FOO f(): the grammar took it for FOO::f
+                return name
             before = self.segments(scope) if scope is not None else []
             return None if name is None or before is None else before + name
         if kind in ("template_type", "template_function", "template_method"):
@@ -231,14 +189,65 @@ class CppReader(Reader):
             node = node.child_by_field_name("declarator") or next((c for c in reversed(node.named_children) if c.type != "comment"), None)
         return node, fn, array, pointer
 
-    def space(self, node) -> str:
-        while self.spaces and self.spaces[-1][0] <= node.start_byte:
+    def around(self, node) -> list[str | None]:
+        at = node.start_byte
+        while self.spaces and not self.counted and self.spaces[-1][1] <= at:
             self.spaces.pop()
-        return "::".join(name for _, name in self.spaces if name)
+        return [name for start, end, name in self.spaces if start <= at < end]
+
+    def space(self, node) -> str:
+        return "::".join(filter(None, self.around(node)))
+
+    def count_spaces(self, root) -> bool:
+        """Namespaces by their braces, for a file that the parser could not follow to the end."""
+        spaces, opened, extra = [], [], 0
+        branches = []                                                             # of every #if: what was open before, and after its first branch
+        for m in BRACES.finditer(self.clean):
+            word = m["directive"]
+            if word:
+                if word.startswith(b"if"):
+                    branches.append((list(opened), []))
+                elif branches and word.startswith((b"el", b"endif")):
+                    before, after = branches[-1]
+                    for n in set(opened if after else ()) - {None, *before}:
+                        spaces[n] = (spaces[n][0], m.start(), spaces[n][2])
+                    after.append(opened)
+                    opened = list(before)
+                    if word == b"endif":                                          # the text goes on as if only the first branch were there
+                        opened = branches.pop()[1][0]
+            elif m["opens"]:
+                opened.append(len(spaces))
+                inline = self.clean[max(0, m.start() - 20): m.start()].rstrip().endswith(b"inline")
+                spaces.append((m.start(), len(self.clean), "" if inline else m["name"] and m["name"].decode()))
+            elif m[0] == b"{":
+                opened.append(None)
+            elif m[0] != b"}":
+                continue
+            elif opened:
+                n = opened.pop()
+                if n is not None:
+                    spaces[n] = (spaces[n][0], m.end(), spaces[n][2])
+            else:
+                extra += 1
+        lost = any(c.type == "namespace" for n in (root, *(c for c in root.children if c.is_error)) for c in n.children)
+        if not spaces or (opened or extra) and not lost:                          # the braces do not add up either
+            return False
+        self.spaces = spaces
+        for start, _, name in spaces:
+            if name:
+                full = "::".join(n for a, b, n in spaces if a <= start < b and n)
+                self.f.uses.append(("namespace", full, self.src.count(b"\n", 0, start) + 1))
+        return True
 
     def add(self, node, name, kind, scope, **more) -> int:
         index = self.define(node, name, kind, scope, **more)
-        self.f.defs[index].space = self.space(node)
+        around = self.around(node)
+        self.f.defs[index].space = "::".join(filter(None, around))
+        if kind == "function" and scope < 0:
+            if any(c.type == "storage_class_specifier" and self.text(c) == "static" for c in node.children):
+                self.f.defs[index].marks = ("static",)
+            elif None in around:                                                  # namespace { .. }: for this file alone
+                self.f.uses.append(("private", str(index), node.start_point[0] + 1))
         return index
 
     @staticmethod
@@ -250,20 +259,35 @@ class CppReader(Reader):
 
     # -- definitions ---------------------------------------------------------------------------
     def on_namespace(self, node, scope):
-        self.space(node)
-        names = self.segments(node.child_by_field_name("name")) or []
-        if any(c.type == "inline" for c in node.children):
-            names = []
-        self.spaces.append((node.end_byte, "::".join(names)))
-        if names:
+        if self.counted:
+            return
+        self.around(node)
+        names = self.segments(node.child_by_field_name("name"))
+        inline = any(c.type == "inline" for c in node.children)
+        self.spaces.append((node.start_byte, node.end_byte, "" if inline else "::".join(names) if names else None))
+        if names and not inline:
             self.f.uses.append(("namespace", self.space(node), node.start_point[0] + 1))
+
+    @staticmethod
+    def is_whole(node) -> bool:
+        """`struct foo x;` needs the definition of foo, while its name is enough for `struct foo;` and `struct foo *x;`."""
+        around = node.parent
+        if around.type == "type_definition":
+            return False
+        shapes = around.children_by_field_name("declarator")
+        if not shapes:
+            return around.type in ("type_descriptor", "parameter_declaration")
+        shapes = [d.child_by_field_name("declarator") or d if d.type == "init_declarator" else d for d in shapes]
+        return any(d.type in ("identifier", "field_identifier", "array_declarator") for d in shapes)
 
     def on_class(self, node, scope):
         body, label = node.child_by_field_name("body"), node.child_by_field_name("name")
         if body is None:
-            if label is not None and label.type == "type_identifier" and self.text(label) not in self.promised:      # class Env;
-                self.promised.add(self.text(label))
-                self.f.uses.append(("promise", self.text(label), node.start_point[0] + 1))
+            if label is not None and label.type == "type_identifier":
+                use = ("whole" if self.is_whole(node) else "promise", self.text(label))
+                if use not in self.promised:
+                    self.promised.add(use)
+                    self.f.uses.append((*use, node.start_point[0] + 1))
             return None
         outer = self.wrapped(node)
         if label is None and outer.type == "type_definition":                     # typedef struct { .. } name;
@@ -339,8 +363,6 @@ class CppReader(Reader):
         d = self.f.defs[index]
         if inits is not None:
             self.bodies[index].insert(0, (inits.start_byte, inits.end_byte))
-        if any(c.type == "storage_class_specifier" and self.text(c) == "static" for c in node.children) and scope < 0:
-            d.marks = ("static",)
         self.finish_function(node, fn, index, typed, outer)
         return index
 
@@ -418,7 +440,11 @@ class CppReader(Reader):
         if not names or len(names) > 1:
             return
         if fn is not None or label.type == "operator_cast":
-            self.prototype(node, names[0], fn, "method", scope)
+            before = node.prev_sibling                                            # its type may be in there, if the grammar gave up on that
+            cut = before is not None and (before.is_error or before.child_count > 0 and before.children[-1].is_missing)
+            plain = node.child_by_field_name("type") is None and label.type == "identifier" and not cut
+            if not plain or names[0] == self.f.defs[scope].name.split("<")[0]:    # BIT(flag); is a macro, X(int); the constructor of X
+                self.prototype(node, names[0], fn, "method", scope)
         else:
             self.attribute(scope, names[0], "t", self.of(node, array), scope)
 
@@ -429,6 +455,8 @@ class CppReader(Reader):
         self.finish_function(node, fn, index, node.child_by_field_name("type"), outer)
 
     def on_declaration(self, node, scope):
+        if scope < 0 and self.is_local(node):                                     # in a function whose head could not be read
+            return
         inside = self.sealed(scope)
         typed = node.child_by_field_name("type")
         for declarator in node.children_by_field_name("declarator"):
@@ -457,6 +485,12 @@ class CppReader(Reader):
                     self.call(node, scope, kind if kind[0] == "g" and kind[1] != ("n", "[]") else ("g", kind[2][0] if kind[0] == "g" else kind, ()))
             else:
                 self.set(scope, names[0], "v", self.ex(value))
+
+    @staticmethod
+    def is_local(node) -> bool:
+        while node is not None and node.type not in ("compound_statement", "namespace_definition", "field_declaration_list"):
+            node = node.parent
+        return node is not None and node.type == "compound_statement"
 
     def on_alias(self, node, scope):
         """using Name = Type; and typedef Type Name;"""

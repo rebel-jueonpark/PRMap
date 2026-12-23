@@ -4,12 +4,16 @@ from __future__ import annotations
 import posixpath
 from collections import defaultdict
 
+from ..facts import is_test
 from .rules import Rules, closeness
 
 C_HEADERS = frozenset(
     "assert complex ctype errno fenv float inttypes iso646 limits locale math setjmp signal stdalign stdarg stdatomic stdbool stddef stdint "
-    "stdio stdlib stdnoreturn string tgmath threads time uchar wchar wctype unistd fcntl pthread dlfcn dirent sched poll memory malloc strings".split()
+    "stdio stdlib stdnoreturn string tgmath threads time uchar wchar wctype unistd fcntl pthread dlfcn dirent sched poll memory malloc strings "
+    "aio alloca byteswap elf endian err error execinfo features fnmatch ftw getopt glob grp iconv ifaddrs langinfo libgen link mqueue netdb omp paths "
+    "pty pwd regex search semaphore spawn syslog termios ucontext utime utmpx wordexp windows winsock2 io direct process conio tchar".split()
 )
+VENDORED = frozenset("deps third_party third-party thirdparty 3rdparty 3rd_party vendor vendors external externals extern submodules".split())
 UNKNOWN = ("?",)
 
 
@@ -31,6 +35,7 @@ class CppRules(Rules):
             self.by_name[posixpath.basename(p)].append(p)
         self.folders = {d for p in linker.files for d in p.split("/")[:-1]}
         self.found: dict[tuple[str, str, bool], str | None] = {}
+        self.searched = self.search_folders()
         self._seen: dict[str, frozenset] = {}
         self._near: dict[tuple[str, str], dict[str, int]] = {}
         self._names: dict = {}
@@ -38,36 +43,39 @@ class CppRules(Rules):
         self._code: dict = {}
         self.index = defaultdict(list)                       # name -> definitions outside of classes
         self.variables = defaultdict(list)
-        self.code = defaultdict(list)                        # (namespace, name) -> functions with their code
+        self.private: set[tuple[str, int]] = set()           # static functions and such, which only one program file sees
         self.known = set()                                   # every namespace
         self.promises = defaultdict(set)                     # class name -> files that only say `class Name;`
+        self.wholes = defaultdict(set)                       # class name -> files that need its definition for `struct name x;`
         self.moved: dict[tuple[str, int], str] = {}          # definitions whose namespace is not written around them
         self.open_macros()
         for path, f in self.facts.items():
+            self.private.update((path, int(text)) for kind, text, _ in f.uses if kind == "private")
             for i, d in enumerate(f.defs):
                 if d.parent < 0 and d.form != "part":
                     self.index[d.name].append((path, i))
-                    if d.kind == "function" and d.form == "" and "static" not in d.marks:
-                        self.code[(self.space(path, i), d.name)].append((path, i))
+                    if "static" in d.marks:
+                        self.private.add((path, i))
             for scope, name in f.binds:
                 if scope < 0:
                     self.variables[name].append(path)
             for kind, name, _ in f.uses:
-                if kind == "promise":
-                    self.promises[name].add(path)
+                if kind in ("promise", "whole"):
+                    (self.promises if kind == "promise" else self.wholes)[name].add(path)
         self.join_parts()
 
     def space(self, path, i) -> str:
-        """The namespace of a definition."""
-        return self.moved.get((path, i)) or self.facts[path].defs[i].space
+        """The namespace of a definition. C has none: what stands in a .c file is for `#ifdef __cplusplus`."""
+        return "" if path.endswith(".c") else self.moved.get((path, i)) or self.facts[path].defs[i].space
 
     def open_macros(self):
         """Namespaces, also those that a macro such as FOO_BEGIN_NAMESPACE opens."""
-        opens, self.means = {}, {}
+        opens, self.means, names = {}, {}, []
         for f in self.facts.values():
             for kind, text, _ in f.uses:
                 if kind in ("opens", "means"):
                     (opens if kind == "opens" else self.means).setdefault(*text.split(" ", 1))
+                    names.append(text.split(" ", 1))
         opens = {macro: self.means.get(space, space) for macro, space in opens.items()}
         for path, f in self.facts.items():
             opened = [(line, opens[text]) for kind, text, line in f.uses if kind == "opened by" and text in opens]
@@ -81,6 +89,12 @@ class CppRules(Rules):
             for space, _ in spaces:
                 parts = space.split("::")
                 self.known.update("::".join(parts[:n]) for n in range(1, len(parts) + 1))
+        self.written = {value: macro for macro, value in names if macro in self.known and value not in self.known}      # namespace FOO_NAMESPACE {
+
+    def named(self, name) -> str:
+        """The namespace that is meant by a name, which may be a macro, or what a macro stands for."""
+        name = name if name in self.known else self.means.get(name, name)
+        return self.written.get(name, name)
 
     def join_parts(self):
         """Methods written outside of their class, usually in another file."""
@@ -90,7 +104,7 @@ class CppRules(Rules):
                 if d.form != "part":
                     continue
                 names = names_of(d.returns)
-                value = self.outer_name(path, i, names[0])
+                value = linker.as_type(path, i, self.outer_name(path, i, names[0]))
                 for name in names[1:]:
                     value = linker.member(value, name) if value else None
                 if value and value[0] == "D" and linker.facts[value[1]].defs[value[2]].kind == "class":
@@ -103,7 +117,6 @@ class CppRules(Rules):
                 if d.parent == i:
                     self.moved[(path, j)] = space
                     self.index[d.name].append((path, j))
-                    self.code[(space, d.name)].append((path, j))
         linker._mro.clear()
         self._names.clear()
         self._code.clear()
@@ -111,26 +124,77 @@ class CppRules(Rules):
     # -- includes ------------------------------------------------------------------------------
     def file(self, path, imp):
         """The file an #include means."""
-        key = (posixpath.dirname(path), imp.module, bool(imp.level))
+        key = (path, imp.module, bool(imp.level))
         if key not in self.found:
             self.found[key] = self._file(*key)
         return self.found[key]
 
-    def _file(self, here, name, quoted):
+    def _file(self, path, name, quoted):
+        beside, name, options = self.options(path, name, quoted)
+        if beside or not options:
+            return beside
+        areas, ranked, bare = self.areas(path), [], "/" not in name
+        for p in options:
+            folder = p[:-len(name) - 1]
+            names = [self.searched.get((area, folder), ()) for area in areas]
+            proven = any(len(n) > (name in n) for n in names)
+            above = not folder or path.startswith(folder + "/")
+            if bare and not quoted and posixpath.dirname(path) == folder:
+                if len(self.angled.get((areas[1], folder), ())) < 2:            # beside the file one writes "x.h", so <x.h> is another one
+                    continue
+            elif bare and not proven and not (above and folder.startswith(areas[-1])):
+                if name == "config.h":                       # the one that ./configure writes, not that of some other program
+                    continue
+                if is_test(p) and not is_test(path) or not quoted and posixpath.basename(folder) not in ("include", "inc"):
+                    continue
+            # What the files of a folder include says more than how close a header is, and that says more than what others include.
+            shared = closeness(p, path) if above or proven or p not in self.longer else -1
+            level = max([area.count("/") + bool(area) + .5 for area, n in zip(areas, names) if n], default=0)
+            ranked.append((max(shared, level), [len(n) for n in names], shared, -p.count("/"), p))
+        return max(ranked)[-1] if ranked else None
+
+    def options(self, path, name, quoted):
+        """(the file right beside the one that asks, the name as it is looked for, every file that ends like it)"""
         name = posixpath.normpath(name)
         if quoted:
-            beside = posixpath.normpath(posixpath.join(here, name))
+            beside = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
             if beside in self.linker.files:
-                return beside
+                return beside, name, ()
         base = posixpath.basename(name)
         if not quoted and "/" not in name and (base.rsplit(".", 1)[0] in C_HEADERS or "." not in base):
-            return None
+            return None, name, ()
         while name.startswith("../"):
             name = name[3:]
-        options = [p for p in self.by_name.get(base, ()) if p == name or p.endswith("/" + name)]
-        if not quoted and "/" not in name:
-            options = [p for p in options if posixpath.basename(posixpath.dirname(p)) in ("", "include", "inc", "src")]
-        return max(options, key=lambda p: (closeness(p, here + "/"), -p.count("/"), p)) if options else None
+        return None, name, [p for p in self.by_name.get(base, ()) if (p == name or p.endswith("/" + name)) and (quoted or p != path)]
+
+    @staticmethod
+    def areas(path):
+        """The file, and the folders around it, out to the whole project or to the library it came with."""
+        parts, out = path.split("/"), [path]
+        stop = next((n + 2 for n, part in enumerate(parts[:-2]) if part in VENDORED), 0)
+        for n in range(len(parts) - 1, stop - 1, -1):
+            out.append("/".join(parts[:n]))
+        return out
+
+    def search_folders(self):
+        """Where the compiler looks for headers. Build files say it in many ways, but an #include that only one file can answer says it too.
+
+        (file or folder, folder searched for it) -> the names that prove it
+        """
+        proof, self.angled, self.longer = defaultdict(set), defaultdict(set), set()
+        for path, f in self.facts.items():
+            areas = self.areas(path)
+            for imp in f.imports:
+                beside, name, options = self.options(path, imp.module, bool(imp.level))
+                if len(options) == 1 and name != "config.h":
+                    if "/" in name:
+                        self.longer.add(options[0])          # its usual name starts further up
+                    for area in areas:
+                        (proof if imp.level or "/" in name else self.angled)[(area, options[0][:-len(name) - 1])].add(name)
+        for key, names in self.angled.items():
+            if len(names) > 1 or key in proof:               # <one.h> alone may well be a header of the system
+                proof[key] |= names
+        return dict(proof)
 
     def seen(self, path) -> frozenset:
         """Every file whose text ends up in this one."""
@@ -167,8 +231,9 @@ class CppRules(Rules):
                         part = part.rpartition("::")[0]
             for kind, name, _ in f.uses:
                 if kind == "using":
+                    name = self.named(name)
                     around += [full for full in (f"{s}::{name}" if s else name for s in list(around)) if full in self.known]
-            found = self._near[key] = {s: n for n, s in reversed(list(enumerate(around)))}
+            found = self._near[key] = {s: n for n, s in enumerate(dict.fromkeys(around))}
         return found
 
     def outer_name(self, path, scope, name):
@@ -180,7 +245,7 @@ class CppRules(Rules):
         return self._names[key]
 
     def _outer_name(self, path, space, name):
-        near, name = self.near(path, space), self.means.get(name, name)
+        near, name = self.near(path, space), self.named(name)
         options = self.index.get(name)
         if options:
             found = self.pick(path, options, near) or self.promised(path, options, near, name)
@@ -204,21 +269,28 @@ class CppRules(Rules):
         return None
 
     def pick(self, path, options, near):
-        best, rank = None, None
+        best, rank, plain = None, None, path.endswith(".c")
         for p, i in options:
             d = self.facts[p].defs[i]
             space = self.space(p, i)
-            if space not in near or p != path and ("static" in d.marks and not is_header(p) or p not in self.seen(path)):
+            if space not in near and not plain or p != path and p not in self.seen(path):
                 continue
-            key = (-near[space], d.form != "declaration", p == path, closeness(p, path), p)
+            key = (-near.get(space, 0), d.kind != "class", d.form != "declaration", p == path, closeness(p, path), p)
             if rank is None or key > rank:
                 best, rank = (p, i), key
         return ("D", *self.implementation(*best)) if best else None
 
+    def type_beside(self, path, scope, value):
+        name, space = self.facts[value[1]].defs[value[2]].name, self.space(path, scope) if scope >= 0 else ""
+        types = [(p, i) for p, i in self.index[name] if self.facts[p].defs[i].kind == "class"]
+        near = self.near(path, space)
+        return self.pick(path, types, near if self.space(*value[1:]) in near else {self.space(*value[1:]): 0}) if types else None
+
     def promised(self, path, options, near, name):
         """A class that is only announced here (class Env;), when it is clear which one that is."""
-        if self.promises.get(name, frozenset()).isdisjoint(self.seen(path)):
-            return None
+        seen = self.seen(path)
+        if self.promises.get(name, frozenset()).isdisjoint(seen) or not self.wholes.get(name, frozenset()).isdisjoint(seen):
+            return None                                      # `struct timeval x;` without a definition in sight: that is the one of the system
         found = [(p, i) for p, i in options if self.facts[p].defs[i].kind == "class" and self.space(p, i) in near]
         if len(found) > 1:
             found = [(p, i) for p, i in found if is_header(p)]
@@ -231,11 +303,21 @@ class CppRules(Rules):
             return path, i
         key = (path, i)
         if key not in self._code:
-            stem = posixpath.basename(path).rsplit(".", 1)[0]
-            every = self.code.get((self.space(path, i), d.name), ())
-            options = [(p, j) for p, j in every if p == path or path in self.seen(p)] or (every if len(every) == 1 else ())
+            stem, space, plain = posixpath.basename(path).rsplit(".", 1)[0], self.space(path, i), path.endswith(".c")
+            found = [o for o in self.index[d.name] if self.coded(*o) and (plain or o[0].endswith(".c") or self.space(*o) == space)]
+            shown, hidden = [o for o in found if o not in self.private], [o for o in found if o in self.private]
+            around = [o for o in hidden if path in self.seen(o[0]) or o[0] in self.seen(path)]                 # in the same program file
+            if key in self.private:
+                options = around or [o for o in shown if path in self.seen(o[0]) or o[0] in self.seen(path)]
+            else:
+                options = [o for o in shown if path in self.seen(o[0])] or [o for o in shown if o[0] in self.seen(path)] \
+                    or (shown if len({p for p, _ in shown}) == 1 else around)
             self._code[key] = max(options, key=lambda o: (posixpath.basename(o[0]).rsplit(".", 1)[0] == stem, closeness(o[0], path), o[0])) if options else key
         return self._code[key]
+
+    def coded(self, path, i) -> bool:
+        d = self.facts[path].defs[i]
+        return d.kind in ("function", "method") and d.form == ""
 
     def package_member(self, value, name):
         _, space, _, path = value
@@ -247,6 +329,9 @@ class CppRules(Rules):
         return found or self.variable(path, name) or (("X", full) if space.split("::")[0] == "std" else None)
 
     # -- edges ---------------------------------------------------------------------------------
+    def needed(self, path, target):
+        return target == path or target in self.seen(path)
+
     def target_files(self, path, imp):
         target = self.file(path, imp)
         return [target] if target else []

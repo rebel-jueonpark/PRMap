@@ -58,6 +58,7 @@ class Linker:
         self.ids: dict[str, list[str]] = {}
         self.top: dict[str, dict[str, int]] = {}
         self.members: dict[tuple[str, int], dict[str, int]] = defaultdict(dict)
+        self.makers: dict[tuple[str, int], int] = {}      # constructors: no name leads to them
         self.imported: dict[str, dict[tuple[int, str], list]] = {}
         self.stars: dict[str, list] = {}
         self.parts: dict[tuple[str, int], list] = {}      # one type written in several places
@@ -76,6 +77,8 @@ class Linker:
                     ids.append(f"{ids[d.parent]}.{d.name}")
                     if not constructors or d.name != f.defs[d.parent].name:
                         self.members[(path, d.parent)][d.name] = i
+                    elif d.form != "declaration":
+                        self.makers[(path, d.parent)] = i
             self.ids[path], self.top[path] = ids, top
             named, stars = defaultdict(list), []
             for imp in f.imports:
@@ -245,7 +248,7 @@ class Linker:
         if tag == "l":
             return ("C", "v", expr[1], path, scope)
         if tag == "g":
-            return self.value(path, scope, expr[1])
+            return self.as_type(path, scope, self.value(path, scope, expr[1]))
         return None
 
     def called(self, path, scope, expr):
@@ -317,6 +320,12 @@ class Linker:
             if expr[0] == "a" and expr[1] and expr[1][0] == "n":             # def draw(box: box.Box)
                 owner = self.type_name(path, scope, expr[1])
                 return self.member(owner, expr[2]) if owner and owner[0] in "MPX" else value
+        return self.as_type(path, scope, value)
+
+    def as_type(self, path, scope, value):
+        """The type where a name means both: struct stat, and the function stat()."""
+        if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind != "class":
+            return self.rule(path).type_beside(path, scope, value) or value
         return value
 
     def element(self, value, how="__iter__"):
@@ -403,7 +412,7 @@ class Linker:
         if d.parent < 0:
             return self.rules[self.facts[path].lang].implementation(path, i)
         for q, m in self.parts.get((path, d.parent), ()):
-            n = self.members.get((q, m), {}).get(d.name)
+            n = self.members.get((q, m), {}).get(d.name, self.makers.get((q, m)) if d.name == self.facts[path].defs[d.parent].name else None)
             if n is not None and self.facts[q].defs[n].form != "declaration":
                 return q, n
         return path, i

@@ -79,8 +79,8 @@ class Reader:
     # -- walking -------------------------------------------------------------------------------
     def read(self, parser: Parser, query: Query) -> Facts:
         f, src = self.f, self.src
-        root = parser.parse(self.prepared(src)).root_node
-        f.error = root.has_error
+        root = self.syntax_tree(parser)
+        f.error = f.error or root.has_error
         found = QueryCursor(query).captures(root)
         clean = bytearray(src)
         for c in found.pop("comment", ()):
@@ -112,9 +112,9 @@ class Reader:
             f.body = digest(normal(self.without(0, len(src), self.cuts[-1]).decode("utf-8", "replace")))
         return f
 
-    def prepared(self, src: bytes) -> bytes:
-        """The code as the parser gets it, at the same positions."""
-        return src
+    def syntax_tree(self, parser: Parser):
+        """The syntax tree. Its positions are those in the code."""
+        return parser.parse(self.src).root_node
 
     def start(self, root):
         """Before the first node."""

@@ -8,7 +8,8 @@ import posixpath
 import re
 from collections import Counter, defaultdict
 
-from .extract import Structure, is_test
+from .extract import Structure
+from .facts import is_test
 
 SCHEMA = "codemap.diff/1"
 WORD = re.compile(r"\w+|[^\w\s]")
