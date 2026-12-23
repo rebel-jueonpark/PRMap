@@ -5,6 +5,7 @@ classes with functions. Every level lists what changed plus a little of what lie
 """
 from __future__ import annotations
 
+import hashlib
 from collections import Counter, defaultdict
 
 from .compare import SCHEMA, Comparison
@@ -22,7 +23,7 @@ MAX_CALLERS = 40
 
 @no_gc
 def to_dict(change: Change, c: Comparison) -> dict:
-    view = _View(c)
+    view = _View(c, change)
     components, edges, moves, beyond = view.components()
     files, file_edges = view.files()
     symbols, symbol_edges = view.symbols()
@@ -31,7 +32,7 @@ def to_dict(change: Change, c: Comparison) -> dict:
         "title": change.title, "url": change.url, "repo": change.repo, "web": change.web, "number": change.number, "author": change.author,
         "base": {"commit": change.base.commit, "name": change.base_name}, "head": {"commit": change.head.commit, "name": change.head_name},
         "headline": [],
-        "summary": view.summary(change),
+        "summary": view.summary(),
         "findings": find_all(c, change.head.sources, components, edges),
         "components": components, "component_edges": edges, "component_moves": moves, "components_beyond": beyond,
         "files": files, "file_edges": file_edges,
@@ -47,14 +48,21 @@ def level_of(node) -> str:
     return node["kind"] if node["kind"] in ("file", "class") else "function"
 
 
+def verb(n) -> str:
+    """What happened to a definition, in one word."""
+    if n["status"] == "modified" and not is_structural(n):
+        return "body"
+    return "renamed" if n["status"] == "moved" and "moved" not in n["changes"] else n["status"]
+
+
 def is_structural(n) -> bool:
     """Whether a changed node changed in itself: its place, name, signature or bases, not only its code."""
     return n["status"] != "modified" or n["changes"] != ["body"]
 
 
 class _View:
-    def __init__(self, c: Comparison):
-        self.c = c
+    def __init__(self, c: Comparison, change: Change):
+        self.c, self.change = c, change
         both = {*c.base.facts, *c.head.facts}
         hot = {node["path"] for n in c.nodes.values() for node in (n["old"], n["new"]) if node and node["path"] in both}
         self.code = Partition([p for p in both if not is_test(p)], [p for p in hot if not is_test(p)])
@@ -116,8 +124,7 @@ class _View:
                 counts[old][level]["moved_out"] += 1
                 moves[(old, new)][level] += 1
             else:
-                what = "body" if level != "file" and not is_structural(n) else n["status"]
-                counts[new or old][level][what] += 1
+                counts[new or old][level][verb(n) if level != "file" else n["status"]] += 1
 
         status = {}
         for id_ in files:
@@ -215,6 +222,8 @@ class _View:
             }
             if old and new and old["path"] != new["path"]:
                 item["old_path"], item["old_component"] = old["path"], self.component(old["path"])
+            if node["path"] in self.change.status:
+                item["diff"] = hashlib.sha256(node["path"].encode()).hexdigest()       # how GitHub names a file in a pull request
             nodes.append(item)
         edges = []
         for x, y in sorted(set(links["base"]) | set(links["head"]) | set(plus) | set(minus)):
@@ -241,6 +250,10 @@ class _View:
             if n["new"] and n["old"] and is_structural(n) and not is_test(n["new"]["path"]):
                 callers = [a for (kind, a, _b), _e in c.head.incoming(id_) if kind == "call" and a not in ids and not is_test(a.split("::")[0])]
                 context.update(sorted(callers)[:4])
+            if "moved" in n["changes"]:
+                was = c.key(n["old"]["parent"])              # the place it came from
+                if was in c.nodes or was in c.head.nodes:
+                    ids.add(was)
         ids |= context
         for id_ in list(ids):                                # the class of every method shown
             node = self.node(id_)
@@ -286,7 +299,7 @@ class _View:
                 ) if v}
         if old and new and old["path"] != new["path"]:
             item["old_file"] = c.key(old["path"])
-        if old and new and "moved" in n["changes"] and old["kind"] == "method":
+        if old and new and "moved" in n["changes"] and old["parent"] != old["path"]:
             item["old_parent"] = c.key(old["parent"])
         if new and new["kind"] == "class":
             own = [i for i in c.head.linker.members.get(new["_def"][-1], {}).values()]
@@ -298,19 +311,18 @@ class _View:
         return item
 
     # -- numbers -------------------------------------------------------------------------------------
-    def summary(self, change: Change) -> dict:
+    def summary(self) -> dict:
         out = {"code": defaultdict(Counter), "test": defaultdict(Counter)}
         for _key, n in self.changed:
             node = n["new"] or n["old"]
             level = level_of(node)
-            what = "body" if level != "file" and not is_structural(n) else n["status"]
-            out["test" if is_test(node["path"]) else "code"][level][what] += 1
+            out["test" if is_test(node["path"]) else "code"][level][verb(n) if level != "file" else n["status"]] += 1
         links = {"code": defaultdict(Counter), "test": defaultdict(Counter)}
         for (kind, a, _b), e in self.c.edges.items():
             links["test" if is_test(a.split("::")[0]) else "code"][kind][e["status"]] += 1
         return {
             **{side: {**{k: dict(sorted(v.items())) for k, v in sorted(out[side].items())}, "links": {k: dict(sorted(v.items())) for k, v in sorted(links[side].items())}} for side in out},
-            "files_changed": len(change.status), "languages": sorted({f.lang for f in self.c.head.facts.values()}),
+            "files_changed": len(self.change.status), "languages": sorted({f.lang for f in self.c.head.facts.values()}),
             "size": {"base": len(self.c.base.facts), "head": len(self.c.head.facts)},
         }
 

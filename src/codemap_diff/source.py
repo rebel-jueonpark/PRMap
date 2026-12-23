@@ -177,6 +177,17 @@ def _title(git: Git, tip: str, number: int, head: str) -> str:
 
 
 # -- local repositories ----------------------------------------------------------------------------
+def default_base(folder: str | Path) -> str:
+    """The branch that work in this repository is usually compared with."""
+    git = Git(folder)
+    if not git.line("rev-parse", "--git-dir", check=False):
+        raise SourceError(f"git 저장소가 아닙니다: {folder}")
+    for name in (git.line("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False), "origin/main", "origin/master", "main", "master"):
+        if name and git.line("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}", check=False):
+            return name
+    raise SourceError("비교할 브랜치를 찾지 못했습니다. --base로 지정해 주세요.")
+
+
 def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambda text: None) -> Change:
     git = Git(folder)
     if not git.line("rev-parse", "--git-dir", check=False):

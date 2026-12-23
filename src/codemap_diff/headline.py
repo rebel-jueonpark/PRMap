@@ -23,7 +23,7 @@ def headline(d: dict) -> list[str]:
     pieces = []
     for level, noun in (("file", "파일"), ("class", "클래스"), ("function", "함수")):
         n = code.get(level, {})
-        words = [f"{n[k]}개 {verb}" for k, verb in (("added", "추가"), ("removed", "삭제"), ("moved", "이동")) if n.get(k)]
+        words = [f"{n[k]}개 {verb}" for k, verb in (("added", "추가"), ("removed", "삭제"), ("moved", "이동"), ("renamed", "이름 변경")) if n.get(k)]
         if words:
             pieces.append(f"{noun} {', '.join(words)}")
     if pieces:
