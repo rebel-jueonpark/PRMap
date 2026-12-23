@@ -37,13 +37,14 @@ MAPS = {
 WRAPPERS = {
     "Promise", "PromiseLike", "Readonly", "Partial", "Required", "NonNullable", "Option", "Box", "Arc", "Rc", "RefCell", "Cell", "Mutex",
     "RwLock", "Result", "Pin", "Cow", "unique_ptr", "shared_ptr", "weak_ptr", "optional", "reference_wrapper", "Optional", "CompletableFuture",
-    "Coroutine", "ref", "RefObject", "MutableRefObject", "OwningOpRef", "MutexGuard", "Weak", "OnceCell", "OnceLock", "LazyLock", "atomic",
+    "Coroutine", "ref", "RefObject", "MutableRefObject", "OwningOpRef", "MutexGuard", "Weak", "OnceCell", "OnceLock", "Lazy", "LazyLock", "LazyCell", "atomic",
 }
 TAKE_ONE = {
     "get", "pop", "popleft", "popitem", "setdefault", "at", "first", "last", "find", "shift", "peek", "front", "back", "poll", "next", "unwrap",
     "expect", "get_mut", "entry", "or_insert", "or_insert_with", "or_default", "pop_front", "pop_back", "first_mut", "last_mut", "iter_mut_next",
 }
 SAME = {"values", "copy", "filter", "slice", "sort", "reverse", "iter", "iter_mut", "into_iter", "values_mut", "clone", "to_vec", "as_ref", "as_mut", "rev", "stream", "collect"}
+OPEN = {"namespace", "module"}
 
 
 class Linker:
@@ -52,24 +53,29 @@ class Linker:
         self.facts = facts
         self.files = files
         self.configs = configs or {}
-        self.rules = {lang: make(self) for lang, make in rules.items()}
+        present = {f.lang for f in facts.values()}
+        self.rules = {lang: make(self) for lang, make in rules.items() if lang in present}
         self.ids: dict[str, list[str]] = {}
         self.top: dict[str, dict[str, int]] = {}
         self.members: dict[tuple[str, int], dict[str, int]] = defaultdict(dict)
         self.imported: dict[str, dict[tuple[int, str], list]] = {}
         self.stars: dict[str, list] = {}
+        self.parts: dict[tuple[str, int], list] = {}      # one type written in several places
         self._mro: dict = {}
         self._memo: dict = {}
         self._busy: set = set()
         for path, f in facts.items():
             ids, top = [], {}
+            constructors = self.rules[f.lang].constructors
             for i, d in enumerate(f.defs):
                 if d.parent < 0:
                     ids.append(f"{path}::{d.name}")
-                    top[d.name] = i
+                    if d.form != "part":             # the name means the type itself, wherever it is
+                        top[d.name] = i
                 else:
                     ids.append(f"{ids[d.parent]}.{d.name}")
-                    self.members[(path, d.parent)][d.name] = i
+                    if not constructors or d.name != f.defs[d.parent].name:
+                        self.members[(path, d.parent)][d.name] = i
             self.ids[path], self.top[path] = ids, top
             named, stars = defaultdict(list), []
             for imp in f.imports:
@@ -80,6 +86,17 @@ class Linker:
             self.imported[path], self.stars[path] = named, stars
         for rule in self.rules.values():
             rule.prepare()
+
+    def join(self, groups):
+        """Says that definitions belong to one type: a Go type and its methods in other files, a C++ class and its .cpp file.
+
+        Each group lists (is only a part, path, definition).
+        """
+        for group in groups:
+            if len(group) > 1:
+                whole = [(path, i) for _, path, i in sorted(group)]
+                for one in whole:
+                    self.parts[one] = [other for other in whole if other != one]
 
     # -- names ----------------------------------------------------------------
     def rule(self, path):
@@ -93,7 +110,8 @@ class Linker:
         inner, cls = True, None
         while scope >= 0:
             d = f.defs[scope]
-            if d.kind != "class" or inner or rule.class_scope_visible:
+            opened = d.form in OPEN                  # a block that only holds definitions
+            if d.kind != "class" or inner or opened or rule.class_scope_visible:
                 hit = f.binds.get((scope, name))
                 if hit:
                     return self.first(path, scope, hit) or UNKNOWN
@@ -102,7 +120,7 @@ class Linker:
                     if value:
                         return value
                 if d.kind == "class":
-                    if inner or rule.implicit_this:
+                    if inner or opened or rule.implicit_this:
                         found = self.class_member(path, scope, name)
                         if found:
                             return found
@@ -144,8 +162,10 @@ class Linker:
             target = self.binding(path, imp, seen)
             if target and target[0] == "M" and target[1] in self.facts:
                 value = self.module_name(target[1], name, seen)
-                if value:
-                    return value
+            else:                                    # a package, or a class whose members are all imported
+                value = self.member(target, name) if target and target[0] in "PD" else None
+            if value:
+                return value
         value = self.rules[f.lang].beyond(path, name, seen)
         return value or (UNKNOWN if known else None)
 
@@ -157,7 +177,8 @@ class Linker:
         fallback = None
         for kind, expr in binds:
             if kind == "s" or kind == "S":
-                owner = self.facts[path].defs[scope].parent
+                d = self.facts[path].defs[scope]
+                owner = scope if d.kind == "class" else d.parent
                 return ("s" if kind == "s" else "D", path, owner)
             if kind == "?":
                 fallback = UNKNOWN
@@ -198,7 +219,7 @@ class Linker:
             if expr[1] == ("n", "super"):
                 cls = self.enclosing_class(path, scope)
                 return ("U", path, cls) if cls is not None else None
-            return self.result(self.value(path, scope, expr[1]))
+            return self.result(self.called(path, scope, expr[1]))
         if tag == "i":
             return self.element(self.value(path, scope, expr[1]))
         if tag == "o":
@@ -215,11 +236,35 @@ class Linker:
             return self.value(path, scope, expr[1])
         return None
 
+    def called(self, path, scope, expr):
+        """What a call reaches."""
+        rule = self.rules[self.facts[path].lang]
+        if expr is None or expr[0] not in ("n", "a") or not rule.methods_apart:
+            return self.value(path, scope, expr)
+        if expr[0] == "a":
+            owner = self.value(path, scope, expr[1])
+            return self.member(owner, expr[2], call=True) if owner else None
+        name = expr[1]
+        if not rule.implicit_this:
+            value = self.value(path, scope, expr)
+            if not value or value[0] not in "DX":    # let config = config(..)
+                value = self.module_name(path, name) or value
+            return value
+        while scope >= 0:                            # a method of a class around this place, or an imported one
+            if self.facts[path].defs[scope].kind == "class":
+                found = self.class_member(path, scope, name, call=True)
+                if found:
+                    return found
+            scope = self.facts[path].defs[scope].parent
+        return self.module_name(path, name)
+
     def instance(self, path, scope, expr):
         """The value of something declared with this type."""
         if expr is None:
             return None
         tag = expr[0]
+        if tag == "v":
+            return self.value(path, scope, expr[1])
         if tag == "o":
             for option in expr[1]:
                 value = self.instance(path, scope, option)
@@ -262,7 +307,7 @@ class Linker:
                 self._busy.discard(value)
         return None
 
-    def member(self, value, name):
+    def member(self, value, name, call=False):
         tag = value[0]
         if tag == "M":
             return self.module_name(value[1], name) if value[1] in self.facts else None
@@ -274,10 +319,14 @@ class Linker:
             return ("K", value, name)
         if tag in "DIsU":
             _, path, i = value
-            d = self.facts[path].defs[i]
-            if d.kind != "class":
-                return None
-            found = self.class_member(path, i, name, skip=tag == "U")
+            if self.facts[path].defs[i].kind != "class":
+                other = self.rules[self.facts[path].lang].namesake(value)
+                return self.member(other, name, call) if other else None
+            found = self.class_member(path, i, name, skip=tag == "U", call=call)
+            if not found and self.facts[path].defs[i].form in OPEN:
+                return self.brought_in(path, i, name)
+            if not found and tag in "Is" and name in self.rules[self.facts[path].lang].handed_on:
+                return ("K", value, name)
             if found and found[0] == "D" and tag != "D":
                 target = self.facts[found[1]].defs[found[2]]
                 if target.kind == "method" and any(m.endswith("property") or m == "get" for m in target.marks):
@@ -285,18 +334,36 @@ class Linker:
             return found
         return None
 
+    def brought_in(self, path, i, name):
+        """What a block that holds definitions takes from elsewhere."""
+        key = (path, i, name, "import")
+        if key in self._busy:
+            return None
+        self._busy.add(key)
+        try:
+            return next(filter(None, (self.binding(path, imp) for imp in self.imported[path].get((i, name), ()))), None)
+        finally:
+            self._busy.discard(key)
+
     def rules_of_package(self, value):
         return self.rules[value[2]]
 
-    def class_member(self, path, i, name, skip=False):
+    def class_member(self, path, i, name, skip=False, call=False):
+        """A method, inner class or field of a class. `skip` leaves out the class itself, for super."""
+        apart = self.rules[self.facts[path].lang].methods_apart
         order = self.mro(path, i)
         for p, k in order[1:] if skip else order:
             j = self.members.get((p, k), {}).get(name)
-            if j is not None:
+            if j is not None and (call or not apart or self.facts[p].defs[j].kind != "method"):
                 return ("D", p, j)
+        return self.field(path, i, name, skip)
+
+    def field(self, path, i, name, skip=False):
+        """What a field of a class holds, or None when there is no such field."""
+        order = self.mro(path, i)
         for p, k in order[1:] if skip else order:
             attrs = self.facts[p].attrs.get((k, name))
-            if attrs:
+            if attrs is not None:
                 key = (p, k, name, "attr")
                 if key in self._memo:
                     return self._memo[key] or UNKNOWN
@@ -320,11 +387,12 @@ class Linker:
         known = self._mro.get(key)
         if known is None:
             self._mro[key] = [key]                   # stops a class that extends itself
-            known = [key]
-            for base in self.bases(path, i):
-                for entry in self.mro(*base):
-                    if entry not in known:
-                        known.append(entry)
+            known = [key, *self.parts.get(key, ())]
+            for part in list(known):
+                for base in self.bases(*part):
+                    for entry in self.mro(*base):
+                        if entry not in known:
+                            known.append(entry)
             self._mro[key] = known
         return known
 
@@ -332,6 +400,8 @@ class Linker:
         d = self.facts[path].defs[i]
         out = []
         for expr in d.bases:
+            if expr[0] == "g" and expr[1][-1] in WRAPPERS and expr[2] and expr[2][0] and not self.type_name(path, d.parent, expr[1]):
+                expr = expr[2][0]                    # type Shared = Arc<Foo>
             value = self.type_name(path, d.parent, expr[1] if expr[0] == "g" else expr)
             if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind == "class" and (value[1], value[2]) != (path, i):
                 out.append((value[1], value[2]))
@@ -362,11 +432,13 @@ class Linker:
             return None
         if tag == "K":
             _, box, name = value
+            if box[0] != "C":                        # shared.lock() still gives what is shared
+                return box
             if name in TAKE_ONE:
                 return self.element(box)
             return box if name in SAME else None
-        if tag == "I" and value:
-            return None
+        if tag == "I" and self.facts[value[1]].defs[value[2]].form == "enum":
+            return value                             # Kind::A(x) is a Kind
         return None
 
     # -- edges ----------------------------------------------------------------
@@ -376,11 +448,11 @@ class Linker:
             owner = self.value(path, scope, expr[1])
             if not owner:
                 return None
-            value = self.member(owner, expr[2])
+            value = self.member(owner, expr[2], call=True)
             sure = owner[0] in "MPDsU"
         else:
-            value = self.value(path, scope, expr)
-            owner, sure = None, expr[0] == "n"
+            value = self.called(path, scope, expr)
+            owner, sure = None, expr[0] in "ng"
         if not value:
             return "external" if owner and owner[0] == "K" else None
         tag = value[0]
@@ -388,6 +460,8 @@ class Linker:
             return "external"
         if tag == "D":
             return value[1], value[2], "exact" if sure else "inferred"
+        if tag == "I" and owner and owner[0] == "D" and self.facts[value[1]].defs[value[2]].form == "enum":
+            return value[1], value[2], "exact"
         if tag in "Is" and not (owner and owner[0] == "C"):      # calling an object
             for hook in self.rules[self.facts[path].lang].call_hooks:
                 found = self.class_member(value[1], value[2], hook)

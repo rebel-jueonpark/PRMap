@@ -65,6 +65,8 @@ def parse_all(sources: dict[str, bytes], jobs: int | None = None, known: dict[st
             skipped[path] = f"larger than {MAX_BYTES // 1_000_000} MB"
         elif b"\0" in src[:8000]:
             skipped[path] = "binary"
+        elif len(src) > 20_000 and src.count(b"\n") * 1000 < len(src):
+            skipped[path] = "minified"
         else:
             todo.append((path, src, path in keep))
     jobs = jobs or min(os.cpu_count() or 1, 8)
@@ -169,6 +171,8 @@ def build(facts: dict[str, Facts], files: list[str], skipped: dict[str, str], so
                 "id": id_, "kind": d.kind, "name": d.name, "path": path, "parent": ids[d.parent] if d.parent >= 0 else path, "lang": f.lang,
                 "line": d.line, "end_line": d.end, "signature": d.sig, "doc": d.doc,
             }
+            if d.form:
+                node["form"] = d.form
             variants = [d.sig]
             if old:                                   # the same name twice: one node, every signature
                 variants = [*old.get("variants", [old["signature"]]), d.sig]
@@ -242,6 +246,7 @@ def link_calls(s, linker):
             source = ids[scope] if scope >= 0 else path
             found = linker.callee(path, scope, expr)
             if found is None:
+                expr = expr[1] if expr[0] == "g" else expr
                 name = expr[2] if expr[0] == "a" else expr[1] if expr[0] == "n" else None
                 if name:
                     s.unresolved.setdefault(source, set()).add(name)

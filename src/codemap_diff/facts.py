@@ -1,7 +1,7 @@
 """What one source file says about itself, before anything is linked across files.
 
 Every language adapter turns a syntax tree into a `Facts` object. Nothing here is
-language specific, so linking (`resolve.py`) and comparing (`compare.py`) are written once.
+language specific, so linking (`link.py`) and comparing (`compare.py`) are written once.
 
 Expressions are kept as small tuples:
 
@@ -13,6 +13,7 @@ Expressions are kept as small tuples:
     ("g", expr, (args,))   a generic type, such as list[Foo]
     ("t", type)            a value declared or cast to a type
     ("l", expr)            a list whose elements are expr
+    ("v", expr)            as a type: whatever type the value expr has (typeof x)
 
 Bindings say what a local name or an attribute stands for: ("t", type), ("v", value),
 ("e", iterable), ("s", None) for the receiver, ("S", None) for the receiver's class and
@@ -42,7 +43,7 @@ class Def:
     sig: str
     doc: str = ""
     params: list[Param] | None = None
-    returns: tuple | None = None
+    returns: tuple | None = None                    # type expression; for a class written in parts, the type a part belongs to
     bases: list = field(default_factory=list)       # type expressions
     base_text: list[str] = field(default_factory=list)
     marks: tuple[str, ...] = ()                     # decorators and modifiers, as written
@@ -50,6 +51,8 @@ class Def:
     variants: list[str] = field(default_factory=list)  # every signature, when a name is defined twice
     size: int = 0                                   # number of words in the body
     code: str = ""                                  # normalised body, only kept for changed files
+    form: str = ""                                  # what a "class" really is: struct, interface, trait, enum, type, namespace, part
+    space: str = ""                                 # C++ namespace or Rust inline module it stands in
 
 
 @dataclass(slots=True)
@@ -79,6 +82,7 @@ class Facts:
     attrs: dict[tuple[int, str], list] = field(default_factory=dict)  # (class, name) -> [(kind, expr, scope)]
     body: str = ""                                   # hash of the code outside every definition
     error: bool = False                              # the parser had to skip over something
+    uses: list[tuple] = field(default_factory=list)  # (package name, member, line), where imports name whole packages
 
 
 def digest(data: bytes) -> str:

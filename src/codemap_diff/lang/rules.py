@@ -12,6 +12,9 @@ class Rules:
     lang = ""
     class_scope_visible = False      # a method body sees its class's names without a receiver
     implicit_this = False
+    methods_apart = False            # methods have names of their own: a field or variable called the same does not hide them
+    constructors = False             # a method named like its class is the constructor
+    handed_on: frozenset = frozenset()   # methods of wrappers that give what is inside: shared.lock()
     call_hooks: tuple[str, ...] = ()
 
     def __init__(self, linker):
@@ -29,6 +32,10 @@ class Rules:
         return None
 
     def package_member(self, value, name):
+        return None
+
+    def namesake(self, value):
+        """A module called like this function, where both may exist."""
         return None
 
     def target_files(self, path, imp):
