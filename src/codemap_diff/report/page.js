@@ -373,6 +373,7 @@ function draw(keep) {
     if (d.label) { const t = el('text', { x: r1(r.mid[0]), y: r1(r.mid[1] + 4), class: `note ${off}` }, d.label); d.nodes.push(t); notes.push(t); }
   }
   lines.replaceChildren(...paths, ...hits, ...notes);
+  settle(G.draws.filter(d => d.label));
   world.dataset.mode = state.mode;
   $('where').replaceChildren(...[
     state.focus && el('button', { onclick: () => { state.focus = null; refresh(); } }, '보는 범위: ', el('b', {}, part(state.focus[0] === 'component' ? state.focus[1] : pathOf(state.focus[1]))), '  ✕'),
@@ -382,6 +383,22 @@ function draw(keep) {
   if (!G.boxes.length) map.append(el('p', { class: 'none' }, D.components.some(c => c.test && c.status !== 'same') && !state.tests ? '테스트가 아닌 코드에는 이 단계에서 보여 줄 변경이 없습니다. 위의 “테스트”를 켜면 테스트의 변경이 보입니다.' : '이 단계에서 보여 줄 변경이 없습니다.'));
   if (!keep) fit();
   mark();
+}
+// A label stands in the middle of its line, or at the nearest place on it where it covers no box and no other label.
+function settle(list) {
+  const taken = G.zones.length ? [] : G.boxes.map(b => [b.x0, b.y0, b.x0 + b.w, b.y0 + b.h]);
+  for (const d of list.sort((p, q) => p.label.length - q.label.length)) {
+    const [path, note] = [d.nodes[0], d.nodes[1]], w = width(d.label, `600 12.5px ${FONT}`) / 2 + 3, all = path.getTotalLength();
+    const at = (x, y) => [x - w, y - 9, x + w, y + 9], over = r => taken.reduce((n, t) => n + Math.max(0, Math.min(r[2], t[2]) - Math.max(r[0], t[0])) * Math.max(0, Math.min(r[3], t[3]) - Math.max(r[1], t[1])), 0);
+    let best = { x: +note.getAttribute('x'), y: note.getAttribute('y') - 4 };
+    best.over = over(at(best.x, best.y));
+    for (let i = 1; best.over && i < 21; i++) {
+      const p = path.getPointAtLength(all * (.5 + (i % 2 ? 1 : -1) * Math.ceil(i / 2) * .04)), n = over(at(p.x, p.y));
+      if (n < best.over) best = { x: p.x, y: p.y, over: n };
+    }
+    note.setAttribute('x', r1(best.x)); note.setAttribute('y', r1(best.y + 4));
+    taken.push(at(best.x, best.y));
+  }
 }
 const hover = b => b.x && b.x.kind && b.x.kind !== 'file' ? `${kindOf(b.x)} ${symName(b.x)}` : b.x?.path || part(b.id || '');
 
@@ -510,13 +527,14 @@ function summaryTab() {
     el('p', { class: 'dim' }, tests.length ? `테스트는 표에서 뺐습니다. ${tests.join(' · ')}` : '테스트의 변경은 없습니다.'),
     kinds('check').length ? [el('h3', {}, '먼저 확인할 점'), kinds('check').map(show)] : null,
     kinds('note').length ? [el('h3', {}, '참고할 점'), kinds('note').map(show)] : null,
-    D.other_files.length ? [el('h3', {}, '지도에 없는 변경'), el('details', {}, el('summary', {}, `구조를 읽지 않는 파일 ${D.other_files.length}개`), el('ul', { class: 'list' }, D.other_files.slice(0, 200).map(f => el('li', {}, el('span', { class: 'grow mono' }, f.path), el('span', { class: 'dim' }, f.why || { A: '추가', D: '삭제', M: '변경', R: '이동' }[f.status])))))] : null,
+    D.other_files.length ? [el('h3', {}, '지도에 없는 변경'), unread('구조를 읽지 않는 파일', D.other_files.filter(f => !f.partly)), unread('일부만 읽은 파일', D.other_files.filter(f => f.partly))] : null,
     el('h3', {}, '이 지도를 읽는 법'),
     el('p', { class: 'dim' }, `코드를 실행하지 않고 읽어서 만든 결과이고, AI가 추측한 내용은 없습니다. 어디를 부르는지 코드만으로 알 수 없는 호출은 그리지 않습니다. 변경 전은 ${D.base.name}에서 이 변경이 갈라져 나온 커밋(${D.base.commit.slice(0, 7)})입니다.`),
     D.components_beyond ? el('p', { class: 'dim' }, `이 변경과 멀리 떨어진 컴포넌트 ${D.components_beyond}개는 지도에서 뺐습니다.`) : null,
     D.notes.map(n => el('p', { class: 'dim' }, n)),
   ];
 }
+const unread = (name, files) => files.length ? el('details', {}, el('summary', {}, `${name} ${files.length}개`), el('ul', { class: 'list' }, files.slice(0, 200).map(f => el('li', {}, el('span', { class: 'grow mono' }, f.path), el('span', { class: 'dim' }, f.why || { A: '추가', D: '삭제', M: '변경', R: '이동' }[f.status]))))) : null;
 const target = id => id && syms.has(id) ? ['symbol', id] : id && files.has(id) ? ['file', id] : null;
 
 let find = '';

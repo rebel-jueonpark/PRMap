@@ -6,6 +6,7 @@ classes with functions. Every level lists what changed plus a little of what lie
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter, defaultdict
 
 from .compare import SCHEMA, Comparison, bases_of
@@ -358,14 +359,19 @@ def _link(kind, a, b, status, edge) -> dict:
     return out
 
 
+WHY = {"binary": "텍스트가 아님", "minified": "압축된 코드", "nested too deeply": "너무 깊게 중첩된 코드"}
+
+
 def _other_files(c, change) -> list[dict]:
-    """Changed files whose structure could not be compared, and why. Nothing is left out in silence."""
+    """Changed files that were not compared, or only in part, and why. Nothing is left out in silence."""
     out = []
     for path, status in sorted(change.status.items()):
         side = c.base if status == "D" else c.head
         if path in side.facts:
             if side.facts[path].error:
-                out.append({"path": path, "status": status, "why": "읽지 못한 문법이 일부 있음"})
+                out.append({"path": path, "status": status, "why": "읽지 못한 문법이 일부 있음", "partly": True})
         else:
-            out.append({"path": path, "status": status, "why": side.skipped.get(path, "")})
+            why = side.skipped.get(path, "")
+            size = re.fullmatch(r"larger than (\d+) MB", why)
+            out.append({"path": path, "status": status, "why": f"{size[1]}MB가 넘음" if size else WHY.get(why, "읽다가 오류가 남" if why else "")})
     return out

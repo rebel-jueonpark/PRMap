@@ -41,8 +41,11 @@ def markdown(d: dict, items: int = 6, symbols: int = 60) -> str:
         if shown < len(rows):
             out.append(f"- 다른 파일에 {len(rows) - shown}개 더 있음")
         out += ["", "</details>"]
-    if d["other_files"]:
-        out += ["", f"구조를 읽지 않는 변경 파일 {len(d['other_files'])}개는 비교에서 빠졌습니다."]
+    partly = [f["path"] for f in d["other_files"] if f.get("partly")]
+    if len(d["other_files"]) > len(partly):
+        out += ["", f"구조를 읽지 않는 변경 파일 {len(d['other_files']) - len(partly)}개는 비교에서 빠졌습니다."]
+    if partly:
+        out += ["", f"일부 문법을 읽지 못한 파일이 {len(partly)}개 있어, 거기서는 빠진 것이 있을 수 있습니다: " + ", ".join(f"`{p}`" for p in partly[:5]) + (f" 외 {len(partly) - 5}개" if len(partly) > 5 else "")]
     return "\n".join(out) + "\n"
 
 

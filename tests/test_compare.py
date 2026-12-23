@@ -3,6 +3,8 @@ import json
 
 from conftest import compared, diff, finding, what
 
+from codemap_diff.markdown import markdown
+
 UTIL = '''
     def load(path):
         """Reads."""
@@ -175,8 +177,10 @@ def test_a_declaration_and_its_code_count_once():
 
 
 def test_files_that_cannot_be_read_are_listed():
-    d = diff({"a.py": "x = 1\n", "b.txt": "one"}, {"a.py": "x = 2\n", "b.txt": "two", "c.py": "\0"})
-    assert {f["path"]: f["why"] for f in d["other_files"]} == {"b.txt": "", "c.py": "binary"}
+    d = diff({"a.py": "x = 1\n", "b.txt": "one"}, {"a.py": "x = 2\n", "b.txt": "two", "c.py": "\0", "d.py": "#" * 2_100_000, "e.py": "def f(:\n    pass\n"})
+    assert {f["path"]: f["why"] for f in d["other_files"]} == {"b.txt": "", "c.py": "텍스트가 아님", "d.py": "2MB가 넘음", "e.py": "읽지 못한 문법이 일부 있음"}
+    text = markdown(d)
+    assert "구조를 읽지 않는 변경 파일 3개는" in text and "읽지 못한 파일이 1개" in text and "`e.py`" in text
 
 
 def test_what_counts_as_the_same_code():
