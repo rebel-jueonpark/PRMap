@@ -1,0 +1,140 @@
+"""Pull requests and local repositories, with real git and without the network."""
+import io
+import json
+import urllib.request
+
+import pytest
+
+from codemap_diff import cli, source
+from codemap_diff.source import SourceError, from_pull_request, from_repository
+
+A = "def f():\n    return 1\n"
+URL = "https://github.com/acme/shop/pull/7"
+
+
+@pytest.fixture
+def pull(repo, monkeypatch):
+    """A repository with pull request 7: made from an older main, which has moved on since."""
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    repo.address = f"file://{repo.folder}"
+    repo.start = repo.commit("Start", {"a.py": A, "b.py": A, "old.py": A * 5})
+    repo.git("checkout", "-q", "-b", "topic")
+    repo.pr = repo.commit("Add c", {"c.py": "from a import f\n\nf()\n", "b.py": A + "# end\n"}, remove=["old.py"])
+    repo.git("update-ref", "refs/pull/7/head", "topic")
+    repo.git("checkout", "-q", "main")
+    repo.moved_on = repo.commit("Something else", {"a.py": A * 2})
+    return repo
+
+
+def offline(*args, **kwargs):
+    raise OSError("no network in tests")
+
+
+def answer(**more):
+    def reply(request, timeout=None):
+        reply.request = request
+        data = {"title": "Add c to the shop", "user": {"login": "kim"}, "base": {"ref": "main", "sha": more.get("sha", "")}, "head": {"ref": "topic", "label": "kim:topic"}}
+        return io.BytesIO(json.dumps(data).encode())
+    return reply
+
+
+def test_a_pull_request_is_compared_with_where_it_left_the_branch(pull):
+    c = from_pull_request(URL, remote=pull.address)
+    assert (c.base.commit, c.head.commit) == (pull.start, pull.pr)
+    assert c.status == {"b.py": "M", "c.py": "A", "old.py": "D"}
+    assert c.head.sources["c.py"].startswith(b"from a") and c.base_name == "main" and c.title == "Add c"
+    assert "GitHub API" in c.notes[0]
+
+
+def test_what_the_api_knows_is_used(pull, monkeypatch):
+    reply = answer(sha=pull.moved_on)
+    monkeypatch.setattr(urllib.request, "urlopen", reply)
+    monkeypatch.setenv("GH_TOKEN", "secret")
+    c = from_pull_request(URL, remote=pull.address)
+    assert (c.title, c.author, c.base_name, c.head_name, c.notes) == ("Add c to the shop", "kim", "main", "kim:topic", [])
+    assert reply.request.full_url == "https://api.github.com/repos/acme/shop/pulls/7"
+    assert reply.request.unredirected_hdrs["Authorization"] == "Bearer secret" and "Authorization" not in reply.request.headers
+
+
+def test_after_a_merge_commit_the_change_is_still_seen(pull):
+    pull.git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from kim/topic\n\nAdd c to the shop", "topic")
+    c = from_pull_request(URL, remote=pull.address)
+    assert (c.base.commit, c.head.commit) == (pull.start, pull.pr) and set(c.status) == {"b.py", "c.py", "old.py"}
+    assert c.title == "Add c to the shop"
+
+
+def test_after_a_squash_the_title_comes_from_the_branch(pull):
+    pull.git("merge", "-q", "--squash", "topic")
+    pull.commit("Add c to the shop (#7)", {})
+    c = from_pull_request(URL, remote=pull.address)
+    assert c.base.commit == pull.start and c.title == "Add c to the shop"
+
+
+def test_new_commits_on_a_pull_request_are_fetched(pull):
+    from_pull_request(URL, remote=pull.address)
+    pull.git("checkout", "-q", "topic")
+    later = pull.commit("More", {"d.py": A})
+    pull.git("update-ref", "refs/pull/7/head", "topic")
+    pull.git("checkout", "-q", "main")
+    assert from_pull_request(URL, remote=pull.address).head.commit == later
+
+
+def test_an_unknown_pull_request_says_so(pull):
+    with pytest.raises(SourceError, match="PR #8의 커밋을 받지 못했습니다"):
+        from_pull_request(URL.replace("7", "8"), remote=pull.address)
+
+
+def test_a_local_repository(pull):
+    c = from_repository(pull.folder, "main", "topic")
+    assert c.base.commit == pull.start and c.title == "Add c" and c.repo == "origin"
+    pull.git("remote", "add", "origin", "git@github.com:acme/shop.git")
+    c = from_repository(pull.folder, "main", "topic")
+    assert (c.repo, c.web) == ("acme/shop", "https://github.com/acme/shop")
+
+
+def test_renames_are_followed_and_links_are_not(repo):
+    base = repo.commit("Start", {"a.py": A * 9})
+    (repo.folder / "link.py").symlink_to("/etc/passwd")
+    repo.git("mv", "a.py", "b.py")
+    head = repo.commit("Move", {})
+    c = from_repository(repo.folder, base, head)
+    assert c.renames == {"a.py": "b.py"} and set(c.head.oids) == {"b.py"}
+
+
+def test_a_token_only_goes_to_its_own_server(monkeypatch):
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_SERVER_URL", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("GITHUB_TOKEN", "a")
+    assert [source._token(h) for h in ("github.com", "git.corp", "evil.example")] == ["a", None, None]
+    monkeypatch.setenv("GITHUB_SERVER_URL", "https://git.corp")
+    assert [source._token(h) for h in ("github.com", "git.corp", "evil.example")] == [None, "a", None]
+    monkeypatch.setenv("GH_HOST", "ghe.corp")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "e")
+    assert source._token("ghe.corp") == "e"
+
+
+@pytest.mark.parametrize("url", ["https://github.com/../x/pull/1", "https://a@evil/x/y/pull/1", "https://github.com/x/y", "https://github.com/x/y/issues/1"])
+def test_odd_addresses_are_refused(url, tmp_path, capsys):
+    assert cli.main([url, "-o", str(tmp_path)]) == 1
+    assert "PR 주소 형식이 아닙니다" in capsys.readouterr().err
+
+
+def test_the_command_line(pull, tmp_path, capsys):
+    out = tmp_path / "out"
+    assert cli.main([str(pull.folder), "--base", "main", "--head", "topic", "-f", "html,json,md", "-o", str(out)]) == 0
+    names = sorted(p.name for p in out.iterdir())
+    assert names == [f"origin-{pull.pr[:7]}.{e}" for e in ("html", "json", "md")]
+    assert json.loads((out / names[1]).read_text())["schema"] == "codemap.diff/1"
+    assert cli.main([str(pull.folder), "--structure", "-o", str(out)]) == 0
+    assert json.loads((out / "origin-structure.json").read_text())["schema"] == "codemap.structure/1"
+    assert cli.main([str(tmp_path / "nothing"), "-o", str(out)]) == 1 and "git 저장소가 아닙니다" in capsys.readouterr().err
+
+
+def test_a_second_run_reads_unchanged_files_from_the_cache(pull, monkeypatch):
+    first = cli.compare(str(pull.folder), "main", "topic")
+    from codemap_diff import extract
+    read = []
+    real = extract.parse_one
+    monkeypatch.setattr(extract, "parse_one", lambda job: read.append(job[0]) or real(job))
+    assert cli.compare(str(pull.folder), "main", "topic") == first
+    assert "a.py" not in read and {"b.py", "c.py"} <= set(read)

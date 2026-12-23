@@ -11,7 +11,7 @@ from collections import defaultdict
 
 from tree_sitter import Parser, Query, QueryCursor
 
-from ..facts import Def, Facts, digest, first_paragraph, one_line
+from ..facts import Def, Facts, digest, first_paragraph, normal, one_line
 
 NOT_DOC = re.compile(r"^(@|eslint|ts-|prettier|istanbul|nolint|clang-format|go:|\+build|region|endregion|#|={3,}|-{3,}|\*{3,}|/{3,}|TODO|FIXME)")
 LEGAL = re.compile(r"copyright|licen[sc]e|spdx|all rights reserved", re.I)
@@ -104,10 +104,12 @@ class Reader:
         f.calls = [(scope, callee, tuple(lines[:20])) for (scope, callee), lines in self.calls.items()]
         for i, d in enumerate(f.defs):
             code = b" ".join(self.without(*part, self.cuts[i]) for part in self.bodies[i])
-            d.body, d.size = digest(code), len(code.split())
-            if self.keep:
+            d.size = len(code.split())
+            if self.keep:                                    # only files that differ are compared
                 d.code = code.decode("utf-8", "replace")
-        f.body = digest(self.without(0, len(src), self.cuts[-1]))
+                d.body = digest(normal(d.code))
+        if self.keep:
+            f.body = digest(normal(self.without(0, len(src), self.cuts[-1]).decode("utf-8", "replace")))
         return f
 
     def prepared(self, src: bytes) -> bytes:

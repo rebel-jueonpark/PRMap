@@ -12,7 +12,8 @@ from pathlib import Path
 
 from . import lang
 
-PR_URL = re.compile(r"^https?://(?P<host>[^/]+)/(?P<owner>[^/]+)/(?P<repo>[^/]+?)/pull/(?P<number>\d+)")
+NAME = r"(?!\.{1,2}/)[\w.-]+"
+PR_URL = re.compile(rf"^https?://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P<repo>{NAME})/pull/(?P<number>\d+)", re.A)
 
 
 class SourceError(Exception):
@@ -64,7 +65,7 @@ class Git:
         return self.run(*args, check=check).decode("utf-8", "replace").strip()
 
     def commit(self, name: str) -> str:
-        found = self.line("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}", check=False)
+        found = "" if name.startswith("-") else self.line("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}", check=False)
         if not found:
             raise SourceError(f"커밋을 찾을 수 없습니다: {name}")
         return found
@@ -129,12 +130,23 @@ def _mirror(host, owner, repo, remote, say) -> Git:
     return git
 
 
+def _token(host: str) -> str | None:
+    """The token that was made for this host. An address from someone else must not lead a token elsewhere."""
+    env = os.environ.get
+    here = (env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/").rsplit("/", 1)[-1]      # in GitHub Actions: the server it runs on
+    if host == "github.com":
+        return env("GH_TOKEN") or (env("GITHUB_TOKEN") if here == host else None)
+    if host == env("GH_HOST"):
+        return env("GH_ENTERPRISE_TOKEN") or env("GITHUB_ENTERPRISE_TOKEN")
+    return env("GITHUB_TOKEN") or env("GH_TOKEN") if host == here else None
+
+
 def _pull_info(host, owner, repo, number) -> dict | None:
     api = "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    token = _token(host)
     request = urllib.request.Request(f"{api}/repos/{owner}/{repo}/pulls/{number}", headers={"Accept": "application/vnd.github+json", "User-Agent": "codemap-diff"})
     if token:
-        request.add_header("Authorization", f"Bearer {token}")
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
     try:
         with urllib.request.urlopen(request, timeout=15) as answer:
             data = json.load(answer)
@@ -173,6 +185,9 @@ def _title(git: Git, tip: str, number: int, head: str) -> str:
     merged = git.line("log", "-1", "--format=%s", "--fixed-strings", f"--grep=(#{number})", tip, check=False)
     if merged.endswith(f"(#{number})"):
         return merged[: -len(f"(#{number})")].strip()
+    body = git.line("log", "-1", "--merges", "--format=%b", f"--grep=^Merge pull request #{number} from ", tip, check=False)
+    if body:
+        return body.splitlines()[0].strip()
     return git.line("log", "-1", "--format=%s", head)
 
 

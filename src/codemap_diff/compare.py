@@ -12,6 +12,7 @@ from .extract import Structure, is_test
 
 SCHEMA = "codemap.diff/1"
 WORD = re.compile(r"\w+|[^\w\s]")
+MODIFIERS = frozenset("public protected private abstract static final sealed default synchronized native strictfp inline virtual constexpr extern export async override readonly".split())
 
 
 # -- which old thing is which new thing ----------------------------------------------------------
@@ -247,13 +248,20 @@ def _signatures(node, name=None):
     sigs = node.get("variants") or [node["signature"]]
     if name:
         sigs = [re.sub(rf"\b{re.escape(node['name'])}\b", name, s, count=1) for s in sigs]
-    return sorted(sigs)
+    return sorted(map(_plain, sigs))
+
+
+def _plain(signature):
+    """A signature without its layout. The order of words such as `static final` means nothing."""
+    words = WORD.findall(signature)
+    n = next((i for i, w in enumerate(words) if w not in MODIFIERS), len(words))
+    return " ".join([*sorted(words[:n]), *words[n:]])
 
 
 def _marks(node):
     """Decorators, annotations and the like. Words such as `static` stand in the signature already."""
     said = {w for s in node.get("variants") or [node["signature"]] for w in s.split()}
-    return [m for m in node.get("marks", ()) if m not in said]
+    return [" ".join(WORD.findall(m)) for m in node.get("marks", ()) if m not in said]
 
 
 def bases_of(s, node):

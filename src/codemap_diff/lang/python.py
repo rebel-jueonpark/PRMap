@@ -6,7 +6,7 @@ import re
 import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
 
-from ..facts import Def, Facts, Import, Param, digest, first_paragraph, one_line
+from ..facts import Def, Facts, Import, Param, digest, first_paragraph, normal, one_line
 
 LANGUAGE = Language(tree_sitter_python.language())
 PARSER = Parser(LANGUAGE)
@@ -219,7 +219,8 @@ class _Reader:
                     if p.type == "identifier":
                         f.binds.setdefault((scope, self.text(p)), []).append(("?", None))
         f.calls = [(scope, callee, tuple(lines[:20])) for (scope, callee), lines in calls.items()]
-        f.body = digest(self.without(0, len(src), outside, doc=root))
+        if self.keep:
+            f.body = digest(normal("\n" + self.without(0, len(src), outside, doc=root).decode("utf-8", "replace"), True))
         return f
 
     def span(self, node):
@@ -288,10 +289,10 @@ class _Reader:
             returns = node.child_by_field_name("return_type")
             d.returns = self.tx(returns) if returns else None
             code = self.without(body.start_byte, node.end_byte, [], doc=body) if body else b""
-        d.body = digest(code)
         d.size = len(code.split())
-        if self.keep:
+        if self.keep:                                        # only files that differ are compared
             d.code = code.decode("utf-8", "replace")
+            d.body = digest(normal("\n" + " " * (body.start_point[1] if body else 0) + d.code, True))
         return index
 
     def inner_defs(self, body):

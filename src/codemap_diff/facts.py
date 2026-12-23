@@ -51,7 +51,7 @@ class Def:
     body: str = ""                                  # hash of the code without comments or docs
     variants: list[str] = field(default_factory=list)  # every signature, when a name is defined twice
     size: int = 0                                   # number of words in the body
-    code: str = ""                                  # normalised body, only kept for changed files
+    code: str = ""                                  # its code without comments, only kept for changed files
     form: str = ""                                  # what a "class" really is: struct, interface, trait, enum, type, namespace, part
     space: str = ""                                 # C++ namespace or Rust inline module it stands in
 
@@ -109,8 +109,37 @@ def first_paragraph(lines, limit: int = 220) -> str:
     return text[:ends[-1]] if ends and ends[-1] > 30 else text[:limit].rsplit(" ", 1)[0] + "…"
 
 
-def digest(data: bytes) -> str:
-    return hashlib.blake2b(b" ".join(data.split()), digest_size=8).hexdigest()
+PIECE = re.compile(
+    r'''"{3}(?:[^"\\]|\\.|"(?!""))*"{3}|'{3}(?:[^'\\]|\\.|'(?!''))*'{3}|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`|\n[^\S\n]*|\w+|[^\w\s]''', re.S
+)
+
+
+def normal(code: str, indented: bool = False) -> str:
+    """Code without its layout: what a formatter changes does not count. `indented`: how far a statement is moved in does."""
+    out, levels, depth, line = [], [], 0, ""
+    for piece in PIECE.findall(code):
+        if piece[0] == "\n":
+            line = piece
+            continue
+        if line:
+            if out and out[-1] == "\\":                      # the statement goes on in the next line
+                out.pop()
+            elif out and out[-1] == "," and piece in ")]}":
+                out.pop()
+            elif indented and not depth:
+                while levels and levels[-1] > len(line):
+                    levels.pop()
+                if not levels or levels[-1] < len(line):
+                    levels.append(len(line))
+                out.append(f"\n{len(levels)}")
+            line = ""
+        depth += (piece in "([{") - (piece in ")]}")
+        out.append(piece)
+    return " ".join(out)
+
+
+def digest(code: str) -> str:
+    return hashlib.blake2b(code.encode("utf-8", "replace"), digest_size=8).hexdigest()
 
 
 def one_line(data: bytes, limit: int = 2000) -> str:
