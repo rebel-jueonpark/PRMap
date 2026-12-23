@@ -25,6 +25,10 @@ def short(id_):
     return id_.split("::", 1)[-1] if "::" in id_ else id_.rsplit("/", 1)[-1]
 
 
+def import_word(c, items):
+    return "include" if items and all(c.head.nodes[i["node"]]["lang"] in ("c", "cpp") for i in items) else "import"
+
+
 def dangling_imports(c):
     before = {(c.match.get(m["path"], m["path"]), m["module"], m["name"]) for m in c.base.missing}
     generated = {m["module"] for m in c.base.missing if m["name"] is None} | {m["module"] for m in c.base.missing}
@@ -32,15 +36,15 @@ def dangling_imports(c):
     for m in c.head.missing:
         key = (m["path"], m["module"], m["name"])
         if key not in before and not (m["path"] not in c.back and m["module"] in generated):
-            what = f"{m['module']}.{m['name']}" if m["name"] else m["module"]
-            items.append({"text": what, "node": m["path"], "path": m["path"], "line": m["line"], "side": "new"})
-    return finding("dangling-import", "check", "없는 이름을 import함", "PR 이후 코드에서 이 이름을 찾을 수 없습니다. 빌드할 때 만들어지는 모듈이면 괜찮습니다.", items)
+            items.append({"text": m["text"], "node": m["path"], "path": m["path"], "line": m["line"], "side": "new"})
+    return finding("dangling-import", "check", f"없는 것을 {import_word(c, items)}함", "PR 이후 코드에서 찾을 수 없습니다. 빌드할 때 만들어지는 파일이면 괜찮습니다.", items)
 
 
 def dangling_calls(c):
+    """Only where no compiler would find them first."""
     items = []
     for (kind, a, b), e in c.edges.items():
-        if kind != "call" or e["status"] != "removed" or a not in c.head.nodes or b in c.head.nodes:
+        if kind != "call" or e["status"] != "removed" or a not in c.head.nodes or b in c.head.nodes or c.head.nodes[a]["lang"] not in ("python", "typescript", "javascript"):
             continue
         name = c.nodes[b]["old"]["name"]
         if name in c.head.unresolved.get(a, ()) and c.nodes[b]["old"]["kind"] != "class":
@@ -124,7 +128,7 @@ def stale_overrides(c):
     items = []
     for id_, n in c.nodes.items():
         old, new = n["old"], n["new"]
-        if not old or not new or new["kind"] != "method" or "signature" not in n["changes"] or new["name"].startswith("__"):
+        if not old or not new or new["lang"] != "python" or new["kind"] != "method" or "signature" not in n["changes"] or new["name"].startswith("__"):
             continue
         before, after = _names(c.base, old), _names(c.head, new)
         if before == after or before is None or after is None:
@@ -151,32 +155,84 @@ def _takes_any(s, node):
     return any(x.kind == "**" for x in s.facts[p].defs[i].params or ())
 
 
+LOADED_IN_ORDER = {"python", "typescript", "javascript", "c", "cpp"}       # elsewhere files of a package may freely use each other
+
+
 def new_cycles(c):
-    """Files that import each other now and did not before. Type-only and in-function imports do not count."""
+    """Files that came to import each other. Type-only and in-function imports do not count.
+
+    Files that reach each other in both directions form a knot. An old knot that merely got a new file
+    is no news. A knot is news if it is new, or if it ties together files that were apart.
+    """
     def graph(s):
         out = defaultdict(set)
         for (kind, a, b), e in s.edges.items():
-            if kind == "import" and not e.get("typing") and not e.get("lazy"):
+            if kind == "import" and not e.get("typing") and not e.get("lazy") and s.nodes[a]["lang"] in LOADED_IN_ORDER:
                 out[a].add(b)
         return out
 
-    now, before, items, seen = graph(c.head), None, [], set()
-    for (kind, a, b), e in sorted(c.edges.items()):
-        if kind != "import" or e["status"] != "added" or e["new"].get("typing") or e["new"].get("lazy"):
+    now = graph(c.head)
+    fresh = sorted((a, b) for (kind, a, b), e in c.edges.items() if kind == "import" and e["status"] == "added" and b in now.get(a, ()))
+    knot = _knots(now) if fresh else {}
+    fresh = [(a, b) for a, b in fresh if a in knot and knot[a] == knot.get(b)]
+    before = _knots(graph(c.base)) if fresh else {}
+
+    def origin(x):
+        old = c.back.get(x)
+        return ("knot", before[old]) if old in before else ("file", x)
+
+    loops, joined, items = [], {}, []
+    for a, b in fresh:
+        loop = _path(now, b, a)
+        olds = {origin(x) for x in loop if x in c.back}
+        if len(olds) != 1 or next(iter(olds))[0] != "knot":
+            loops.append((len(loop), a, loop))
+
+    def root(x):
+        while x in joined:
+            x = joined[x]
+        return x
+
+    for _length, a, loop in sorted(loops):                   # the shortest loops that explain every knot
+        roots = sorted({root(origin(x)) for x in loop})
+        if len(roots) > 1:
+            joined.update(dict.fromkeys(roots[1:], roots[0]))
+            line = c.edges[("import", a, loop[0])]["new"]["lines"][0]
+            items.append({"text": " → ".join(short(x) for x in [a, *loop]), "node": a, "path": a, "line": line, "side": "new", "nodes": loop})
+    word = import_word(c, items)
+    return finding("cycle", "check", f"새로 생긴 순환 {word}", f"서로를 {word}하게 되어 불러오는 순서에 따라 오류가 날 수 있습니다.", items)
+
+
+def _knots(graph) -> dict:
+    """The files that can reach each other, as file -> number of its group. Files outside any group are left out."""
+    order, low, group, stack, done = {}, {}, {}, [], set()
+    for start in sorted(graph):
+        if start in order:
             continue
-        back = _path(now, b, a)
-        if not back:
-            continue
-        loop = frozenset(back)
-        if loop in seen:
-            continue
-        before = before or graph(c.base)
-        olds = [c.back.get(x) for x in back]
-        if all(olds) and _path(before, olds[0], olds[-1]) and _path(before, olds[-1], olds[0]):
-            continue                                     # they already depended on each other
-        seen.add(loop)
-        items.append({"text": " → ".join(short(x) for x in [a, *back]), "node": a, "path": a, "line": e["new"]["lines"][0], "side": "new", "nodes": back})
-    return finding("cycle", "check", "새로 생긴 순환 import", "서로를 import하게 되어 불러오는 순서에 따라 오류가 날 수 있습니다.", items)
+        order[start] = low[start] = len(order)
+        stack.append(start)
+        work = [(start, iter(sorted(graph[start])))]
+        while work:
+            x, rest = work[-1]
+            for y in rest:
+                if y not in order:
+                    order[y] = low[y] = len(order)
+                    stack.append(y)
+                    work.append((y, iter(sorted(graph.get(y, ())))))
+                    break
+                if y not in done:
+                    low[x] = min(low[x], order[y])
+            else:
+                work.pop()
+                if work:
+                    low[work[-1][0]] = min(low[work[-1][0]], low[x])
+                if low[x] == order[x]:
+                    k = stack.index(x)
+                    done.update(stack[k:])
+                    if len(stack) - k > 1:
+                        group.update(dict.fromkeys(stack[k:], order[x]))
+                    del stack[k:]
+    return group
 
 
 def _path(graph, start, goal, limit=20000):
@@ -201,31 +257,46 @@ def new_packages(c):
     items = []
     for name, files in sorted(c.head.externals.items()):
         if name not in c.base.externals:
-            where = sorted(files)[0]
-            items.append({"text": f"{name} (파일 {len(files)}개)", "node": where, "path": where, "line": 1, "side": "new"})
+            where = min(files, key=lambda p: (is_test(p), p))
+            items.append({"text": f"{name} ({'테스트 ' if is_test(where) else ''}파일 {len(files)}개)", "node": where, "path": where, "line": 1, "side": "new"})
     return finding("new-package", "check", "처음 쓰는 외부 패키지", "이 저장소의 다른 곳에서는 쓰지 않던 패키지입니다.", items)
 
 
 def gone_names(c):
     """Public names that are no longer where other repositories would import them from."""
-    items = []
+    known = {}
+
+    def public(path):
+        """The names of a base file that others may use, and whether each can still be found where it was."""
+        if path not in known:
+            linker, f = c.base.linker, c.base.facts[path]
+            before, after = linker.rule(path), c.head.linker.rules.get(f.lang)
+            address = before.address(path)
+            known[path] = {name: bool(after and after.at(address, name)) for name, i in linker.top.get(path, {}).items() if before.public(path, f.defs[i])}
+        return known[path]
+
+    items, lost = [], defaultdict(list)
     for id_, n in sorted(c.nodes.items()):
         old, new = n["old"], n["new"]
-        if not old or old["kind"] not in ("class", "function") or is_test(old["path"]) or old["parent"] != old["path"] or not old["lang"]:
-            continue
-        if old["name"].startswith("_") or "/." in "/" + old["path"]:
+        if not old or old["kind"] not in ("class", "function") or is_test(old["path"]) or old["parent"] != old["path"] or "/." in "/" + old["path"]:
             continue
         if new and new["path"] == old["path"] and new["name"] == old["name"]:
             continue
         if new is None or "moved" in n["changes"] or "renamed" in n["changes"]:
-            if old["path"] in c.head.facts and c.head.linker.module_name(old["path"], old["name"]):
-                continue                                 # the old address still works
+            if public(old["path"]).get(old["name"], True):
+                continue                                 # it was not public, or the old address still works
+            if new is None and old["path"] not in c.match:
+                lost[old["path"]].append(old["name"])
+                continue
             where = f" → {new['path']}" if new and new["path"] != old["path"] else f" → {new['name']}" if new else " (삭제)"
             items.append({"text": f"{old['name']}{where}", "node": id_, "path": old["path"], "line": old["line"], "side": "old"})
+    for path, names in sorted(lost.items()):
+        some = ", ".join(names[:3]) + (f" 외 {len(names) - 3}개" if len(names) > 3 else "")
+        items.append({"text": f"{some} ({short(path)} 삭제)", "node": c.key(path), "path": path, "line": 1, "side": "old"})
     for old_path, new_path in sorted(c.match.items()):
         node = c.base.nodes[old_path]
         if node["kind"] == "file" and old_path != new_path and node["lang"] and not is_test(old_path) and old_path not in c.head.nodes:
-            names = [k for k in c.base.linker.top.get(old_path, ()) if not k.startswith("_")]
+            names = [name for name, found in public(old_path).items() if not found]
             if names:
                 items.append({"text": f"{short(old_path)}의 이름 {len(names)}개 → {new_path}", "node": new_path, "path": old_path, "line": 1, "side": "old"})
     return finding("gone-name", "note", "예전 경로로 더는 쓸 수 없는 공개 이름", "이 저장소 밖에서 import하고 있다면 함께 고쳐야 합니다.", items)
@@ -268,8 +339,12 @@ def changed_bases(c):
         old, new = n["old"], n["new"]
         if old and new and old["kind"] == "class" and "bases" in n["changes"] and not is_test(new["path"]):
             a, b = _base_names(c.base, old), _base_names(c.head, new)
-            items.append({"text": f"{new['name']}: {', '.join(a) or '없음'} → {', '.join(b) or '없음'}", "node": id_, "path": new["path"], "line": new["line"], "side": "new"})
-    return finding("changed-base", "note", "상위 클래스가 바뀐 클래스", "물려받는 메서드와 속성이 달라집니다.", items)
+            if len(a) + len(b) > 6:                      # a long list says less than what is new and what is gone
+                text = ", ".join([*(f"+{x}" for x in b if x not in a), *(f"-{x}" for x in a if x not in b)]) or "순서가 바뀜"
+            else:
+                text = f"{', '.join(a) or '없음'} → {', '.join(b) or '없음'}"
+            items.append({"text": f"{new['name']}: {text}", "node": id_, "path": new["path"], "line": new["line"], "side": "new"})
+    return finding("changed-base", "note", "상위 타입이 바뀐 타입", "물려받거나 구현하는 것이 달라집니다.", items)
 
 
 def _base_names(s, node):

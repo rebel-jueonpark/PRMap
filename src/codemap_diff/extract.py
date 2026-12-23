@@ -139,7 +139,7 @@ class Structure:
             nodes.append({k: v for k, v in node.items() if k[0] != "_"})
         return {
             "schema": SCHEMA,
-            "languages": sorted({f.lang for f in self.facts.values()}),
+            "languages": sorted({self.nodes[p]["lang"] for p in self.facts}),
             "nodes": nodes,
             "edges": [self.edges[k] for k in sorted(self.edges)],
             "externals": [{"name": k, "files": sorted(v)} for k, v in sorted(self.externals.items())],
@@ -154,11 +154,12 @@ def build(facts: dict[str, Facts], files: list[str], skipped: dict[str, str], so
     configs = {p: b for p, b in (sources or {}).items() if lang.is_config(p)}
     linker = Linker(facts, set(files), lang.RULES, configs)
     s.linker = linker
+    plain_c = not any(f.lang == "cpp" and lang.label_of(p, True) == "cpp" for p, f in facts.items())
     for path in files:
         f = facts.get(path)
         s.nodes[path] = {
             "id": path, "kind": "file", "name": path.rsplit("/", 1)[-1], "path": path, "parent": None,
-            "lang": f.lang if f else lang.language_of(path), "line": 1, "end_line": f.loc if f else None, "signature": None,
+            "lang": lang.label_of(path, plain_c) if f or lang.language_of(path) else None, "line": 1, "end_line": f.loc if f else None, "signature": None,
             "doc": f.doc if f else "", "loc": f.loc if f else None, "test": is_test(path), "_body": f.body if f else "",
         }
         if not f:
@@ -168,7 +169,7 @@ def build(facts: dict[str, Facts], files: list[str], skipped: dict[str, str], so
             id_ = ids[i]
             old = s.nodes.get(id_)
             node = {
-                "id": id_, "kind": d.kind, "name": d.name, "path": path, "parent": ids[d.parent] if d.parent >= 0 else path, "lang": f.lang,
+                "id": id_, "kind": d.kind, "name": d.name, "path": path, "parent": ids[d.parent] if d.parent >= 0 else path, "lang": s.nodes[path]["lang"],
                 "line": d.line, "end_line": d.end, "signature": d.sig, "doc": d.doc,
             }
             if d.form:
@@ -218,7 +219,7 @@ def link_imports(s, linker):
             if outside:
                 s.externals.setdefault(outside, set()).add(path)
             elif rule.missing(path, imp):
-                s.missing.append({"path": path, "line": imp.line, "module": "." * imp.level + imp.module, "name": imp.name})
+                s.missing.append({"path": path, "line": imp.line, "module": ("." * imp.level if f.lang == "python" else "") + imp.module, "name": imp.name, "text": rule.spell(imp)})
         for target, imps in used.items():
             edge = add_edge(s, "import", path, target, tuple(i.line for i in imps))
             edge["names"] = sorted({i.name for i in imps if i.name})

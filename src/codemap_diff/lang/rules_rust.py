@@ -58,6 +58,8 @@ class RustRules(Rules):
             self.needs_of(crate, shared)
         self.home: dict[str, tuple[str, str | None, Crate | None]] = {}      # file -> (first file of its crate, parent module, crate)
         self.children: dict[tuple[str, int, str], str] = {}
+        self.places: dict[str, tuple[str, str]] = {}         # file -> (the file that says `mod x;`, x)
+        self._addresses = None
         for folder in sorted(self.crates):
             for root in self.roots(self.crates[folder]):
                 self.walk(root, self.crates[folder])
@@ -147,6 +149,8 @@ class RustRules(Rules):
                 child = next((p for p in map(posixpath.normpath, options) if p in self.facts), None)
                 if child:
                     self.children.setdefault((path, imp.scope, imp.name), child)
+                    if child not in self.home:
+                        self.places.setdefault(child, (path, "::".join([*inside, imp.name])))
                     own = posixpath.basename(child) == "mod.rs" or given
                     stack.append((child, path, posixpath.dirname(child) if own else child[:-3]))
 
@@ -252,6 +256,27 @@ class RustRules(Rules):
         head = imp.module.split("::")[0] or imp.name
         value = self.crate_named(path, head) if head else None
         return value[1] if value and value[0] == "X" and value[1] not in STD else None
+
+    def spell(self, imp):
+        if imp.module == "mod" or imp.module.startswith("mod "):
+            return f"mod {imp.name}"
+        return "::".join(n for n in (imp.module, imp.name or "*") if n)
+
+    def public(self, path, d):
+        return d.sig.startswith("pub ") or d.form == "macro"
+
+    def address(self, path):
+        names, crate = [], self.home[path][2] if path in self.home else None
+        while path in self.places:
+            path, name = self.places[path]
+            names.insert(0, name)
+        return (crate.package if crate else "", path if not crate or path != crate.lib else "", "::".join(names))
+
+    def at(self, address, name):
+        if self._addresses is None:
+            self._addresses = {self.address(p): p for p in sorted(self.facts, reverse=True)}
+        path = self._addresses.get(address)
+        return self.linker.module_name(path, name) if path else None
 
     def missing(self, path, imp):
         if imp.module == "mod" or imp.module.startswith("mod "):

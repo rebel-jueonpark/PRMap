@@ -106,7 +106,7 @@ class CppRules(Rules):
     # -- includes ------------------------------------------------------------------------------
     def file(self, path, imp):
         """The file an #include means."""
-        key = (posixpath.dirname(path), imp.module, imp.name == '"')
+        key = (posixpath.dirname(path), imp.module, bool(imp.level))
         if key not in self.found:
             self.found[key] = self._file(*key)
         return self.found[key]
@@ -242,8 +242,19 @@ class CppRules(Rules):
             return None
         return head
 
+    def spell(self, imp):
+        return imp.module
+
+    def public(self, path, d):
+        return is_header(path) and "static" not in d.marks
+
+    def at(self, address, name):
+        options = self.index.get(name)
+        spaces = {self.space(p, i): 0 for p, i in options or ()}
+        return self.pick(address, options, spaces) if options and address in self.facts else None
+
     def missing(self, path, imp):
-        return imp.name == '"' and self.file(path, imp) is None and self.external(path, imp) is None
+        return bool(imp.level) and self.file(path, imp) is None and self.external(path, imp) is None
 
 
 def is_header(path) -> bool:

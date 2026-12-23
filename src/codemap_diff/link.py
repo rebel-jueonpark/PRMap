@@ -353,13 +353,21 @@ class Linker:
         for p, k in order[1:] if skip else order:
             j = self.members.get((p, k), {}).get(name)
             if j is not None and (call or not apart or self.facts[p].defs[j].kind != "method"):
-                if self.facts[p].defs[j].form == "declaration":      # its code may stand in another file
-                    for q, m in self.parts.get((p, k), ()):
-                        n = self.members.get((q, m), {}).get(name)
-                        if n is not None and self.facts[q].defs[n].form != "declaration":
-                            return ("D", q, n)
-                return ("D", p, j)
+                return ("D", *self.code_of(p, j))
         return self.field(path, i, name, skip)
+
+    def code_of(self, path, i):
+        """Where the code of a declared C or C++ function stands; other definitions stand for themselves."""
+        d = self.facts[path].defs[i]
+        if d.form != "declaration":
+            return path, i
+        if d.parent < 0:
+            return self.rules[self.facts[path].lang].implementation(path, i)
+        for q, m in self.parts.get((path, d.parent), ()):
+            n = self.members.get((q, m), {}).get(d.name)
+            if n is not None and self.facts[q].defs[n].form != "declaration":
+                return q, n
+        return path, i
 
     def field(self, path, i, name, skip=False):
         """What a field of a class holds, or None when there is no such field."""

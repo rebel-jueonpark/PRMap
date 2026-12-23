@@ -89,6 +89,19 @@ class GoRules(Rules):
             return None
         return "/".join(head[:3] if head[0] in ("github.com", "gitlab.com", "bitbucket.org", "golang.org") else head[:2])
 
+    def spell(self, imp):
+        return imp.module
+
+    def public(self, path, d):
+        return d.name[:1].isupper() and not path.endswith("_test.go")
+
+    def address(self, path):
+        return posixpath.dirname(path), self.linker.facts[path].package
+
+    def at(self, address, name):
+        path = self.names.get(address, {}).get(name)
+        return self.linker.module_name(path, name) if path else None
+
     def missing(self, path, imp):
         folder = self.folder(imp.module)
         return folder is not None and folder not in self.package

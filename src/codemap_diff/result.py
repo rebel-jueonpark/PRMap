@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from collections import Counter, defaultdict
 
-from .compare import SCHEMA, Comparison
+from .compare import SCHEMA, Comparison, bases_of
 from .components import Partition
 from .extract import is_test, no_gc
 from .findings import find_all
@@ -67,14 +67,31 @@ class _View:
         hot = {node["path"] for n in c.nodes.values() for node in (n["old"], n["new"]) if node and node["path"] in both}
         self.code = Partition([p for p in both if not is_test(p)], [p for p in hot if not is_test(p)])
         self.tests = Partition([p for p in both if is_test(p)], [p for p in hot if is_test(p)], limit=4)
+        self.folders = {self.code.of(p) for p in both if not is_test(p)}
         self.group: dict[str, str] = {}
-        self.changed = [(k, n) for k, n in sorted(c.nodes.items()) if (n["new"] or n["old"])["path"] in (c.head.facts if n["new"] else c.base.facts)]
+        self.changed, self.inner_tests = [], []
+        for k, n in sorted(c.nodes.items()):
+            s, node = (c.head, n["new"]) if n["new"] else (c.base, n["old"])
+            if node["path"] not in s.facts or node["kind"] != "file" and self._said_elsewhere(s, node):
+                continue
+            (self.inner_tests if node.get("form") == "tests" and not is_test(node["path"]) else self.changed).append((k, n))
         self.structural_files = {self.file_of(k) for k, n in self.changed if is_structural(n) and (n["new"] or n["old"])["kind"] != "file" or n["status"] != "modified"}
+
+    def _said_elsewhere(self, s, node) -> bool:
+        """A C function changes twice, where it is declared and where its code is. The code speaks for both."""
+        if node.get("form") != "declaration":
+            return False
+        p, i = s.linker.code_of(*node["_def"][-1])
+        id_ = s.linker.ids[p][i]
+        return id_ != node["id"] and (id_ if s is self.c.head else self.c.key(id_)) in self.c.nodes
 
     def component(self, path: str) -> str:
         found = self.group.get(path)
         if found is None:
-            found = self.group[path] = (self.tests if is_test(path) else self.code).of(path)
+            found = (self.tests if is_test(path) else self.code).of(path)
+            if is_test(path) and found in self.folders:      # tests that stand beside the code are still not the code
+                found = f"{found} (테스트)" if found else "(테스트)"
+            self.group[path] = found
         return found
 
     def file_of(self, id_: str) -> str:
@@ -288,6 +305,8 @@ class _View:
             return item
         parent = self.parent_of(id_)
         item["parent"] = parent if parent != item["file"] else None
+        if node.get("form"):
+            item["form"] = node["form"]
         if n:
             item["changes"], item["structural"] = n["changes"], is_structural(n)
         if node["doc"]:
@@ -296,7 +315,10 @@ class _View:
             if side:
                 item[name] = {k: v for k, v in (
                     ("path", side["path"]), ("line", side["line"]), ("end", side["end_line"]), ("signature", side["signature"]), ("marks", side.get("marks")), ("variants", side.get("variants")),
+                    ("bases", bases_of(c.base if side is old else c.head, side) if n and "bases" in n["changes"] else None),
                 ) if v}
+        if old and new and old["name"] != new["name"]:
+            item["old_name"] = old["name"]
         if old and new and old["path"] != new["path"]:
             item["old_file"] = c.key(old["path"])
         if old and new and "moved" in n["changes"] and old["parent"] != old["path"]:
@@ -317,12 +339,14 @@ class _View:
             node = n["new"] or n["old"]
             level = level_of(node)
             out["test" if is_test(node["path"]) else "code"][level][verb(n) if level != "file" else n["status"]] += 1
+        for _key, n in self.inner_tests:
+            out["test"]["class"][verb(n)] += 1
         links = {"code": defaultdict(Counter), "test": defaultdict(Counter)}
         for (kind, a, _b), e in self.c.edges.items():
             links["test" if is_test(a.split("::")[0]) else "code"][kind][e["status"]] += 1
         return {
             **{side: {**{k: dict(sorted(v.items())) for k, v in sorted(out[side].items())}, "links": {k: dict(sorted(v.items())) for k, v in sorted(links[side].items())}} for side in out},
-            "files_changed": len(self.change.status), "languages": sorted({f.lang for f in self.c.head.facts.values()}),
+            "files_changed": len(self.change.status), "languages": sorted({self.c.head.nodes[p]["lang"] for p in self.c.head.facts}),
             "size": {"base": len(self.c.base.facts), "head": len(self.c.head.facts)},
         }
 

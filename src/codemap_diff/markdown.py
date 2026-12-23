@@ -1,10 +1,10 @@
 """The comparison as a short text: for a comment on the pull request, or as input for an LLM."""
 from __future__ import annotations
 
-from .headline import label
+from .headline import class_noun, label
 
 WORD = {"added": "추가", "removed": "삭제", "modified": "변경", "moved": "이동"}
-CHANGE = {"moved": "다른 곳으로 옮김", "renamed": "이름 변경", "signature": "시그니처 변경", "bases": "상위 클래스 변경", "marks": "데코레이터·수식어 변경", "body": "내용 변경"}
+CHANGE = {"moved": "다른 곳으로 옮김", "renamed": "이름 변경", "signature": "시그니처 변경", "bases": "상위 타입 변경", "marks": "데코레이터·수식어 변경", "body": "내용 변경"}
 MAX_EDGES = 30
 
 
@@ -25,15 +25,21 @@ def markdown(d: dict, items: int = 6, symbols: int = 60) -> str:
                     out.append(f"  - 외 {f['count'] - items}개")
     rows = _symbols(d)
     if rows:
-        out += ["", "<details><summary>구조가 바뀐 클래스와 함수</summary>", ""]
-        file = None
-        for s in rows[:symbols]:
-            if s["file"] != file:
-                file = s["file"]
-                out.append(f"- `{file}`")
-            out.append(f"  - {_symbol(s)}")
-        if len(rows) > symbols:
-            out.append(f"- 외 {len(rows) - symbols}개")
+        noun = class_noun(s.get("form", "") for s in rows if s["kind"] == "class")
+        out += ["", f"<details><summary>구조가 바뀐 {noun + '과' if noun == '타입' else noun + '와'} 함수</summary>", ""]
+        files, shown = {}, 0
+        for s in rows:
+            files.setdefault(s["file"], []).append(s)
+        for file, inside in sorted(files.items()):
+            limit = 12 if len({s["status"] for s in inside}) == 1 and inside[0]["status"] in ("added", "removed") else 30
+            some = inside[:min(limit, symbols - shown)]
+            if some:
+                out += [f"- `{file}`", *(f"  - {_symbol(s)}" for s in some)]
+                if len(some) < len(inside):
+                    out.append(f"  - 외 {len(inside) - len(some)}개")
+                shown += len(inside)
+        if shown < len(rows):
+            out.append(f"- 다른 파일에 {len(rows) - shown}개 더 있음")
         out += ["", "</details>"]
     if d["other_files"]:
         out += ["", f"구조를 읽지 않는 변경 파일 {len(d['other_files'])}개는 비교에서 빠졌습니다."]
@@ -70,14 +76,23 @@ def _symbols(d):
 
 
 def _symbol(s) -> str:
-    name = s["id"].split("::", 1)[-1].removesuffix(" (이전)")
+    name = s["id"].split("::", 1)[-1].removesuffix(" (이전)").replace("`", "'")
     old, new = s.get("old"), s.get("new")
     what = WORD[s["status"]] if s["status"] in ("added", "removed") else ", ".join(CHANGE[c] for c in s["changes"])
     line = f"`{name}` {what}"
-    if "signature" in s.get("changes", ()) or "bases" in s.get("changes", ()):
-        line += f": {_code(old['signature'])} → {_code(new['signature'])}"
-    elif old and new and old["path"] != new["path"]:
-        line += f" (이전 위치 `{old['path']}`)"
+    changes = s.get("changes", ())
+    was = [f"이전 이름 `{s['old_name']}`"] if "old_name" in s else []
+    if old and new and old["path"] != new["path"]:
+        was.append(f"이전 위치 `{old['path']}`")
+    if was:
+        line += f" ({', '.join(was)})"
+    if "bases" in changes and old["signature"] == new["signature"]:
+        a, b = old.get("bases", []), new.get("bases", [])
+        line += ": " + ", ".join([*(f"+{_code(x)}" for x in b if x not in a), *(f"-{_code(x)}" for x in a if x not in b)])
+    elif "signature" in changes or "bases" in changes:
+        a, b = old.get("variants", [old["signature"]]), new.get("variants", [new["signature"]])
+        gone, come = [_code(x) for x in a if x not in b], [_code(x) for x in b if x not in a]     # one name can have several
+        line += f": {', '.join(gone)} → {', '.join(come)}" if gone and come else ": " + ", ".join([*(f"+{x}" for x in come), *(f"-{x}" for x in gone)])
     return line
 
 

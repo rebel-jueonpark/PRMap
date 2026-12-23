@@ -21,10 +21,17 @@ const index = list => new Map(list.map(x => [x.id, x]));
 const tail = p => p.slice(p.lastIndexOf('/') + 1);
 const front = p => p.slice(0, p.lastIndexOf('/') + 1);
 const part = id => id === '' ? '(최상위)' : id;
+// A component is named by its folder, and a folder that everyone calls the same by the one above it too.
+const folder = id => (id.match(/(?:^|\/)([^/]+\/(?:src|lib|source|sources|include|python))$/) || [])[1] || tail(id);
+const above = id => id.slice(0, id.length - folder(id).length);
 const SHAPE = { added: 'M8 3.5v9M3.5 8h9', removed: 'M3.5 8h9', moved: 'M3 8h9M8.5 4.2L12.3 8l-3.8 3.8', modified: 'M3 9.2c1.6-3 3.4-3 5-1.2s3.4 1.8 5-1.2', changed: 'M3 9.2c1.6-3 3.4-3 5-1.2s3.4 1.8 5-1.2' };
 const WORD = { added: '추가', removed: '삭제', moved: '이동', renamed: '이름 변경', modified: '변경', changed: '변경', same: '그대로' };
-const KIND = { file: '파일', class: '클래스', function: '함수', method: '메서드' };
-const LINK = { import: 'import', call: '호출', inherit: '상속' };
+// Not every language has classes. There, and where languages meet, the word is type.
+const TYPE = D.symbols.some(s => s.kind === 'class' && s.form && s.form !== 'class' && !s.test && s.status !== 'same') ? '타입' : '클래스';
+const KIND = { file: '파일', class: TYPE, function: '함수', method: '메서드' };
+const FORM = { class: '클래스', struct: '구조체', interface: '인터페이스', trait: '트레잇', enum: '열거형', union: '공용체', type: '타입', namespace: '네임스페이스', module: '모듈', object: '객체', record: '레코드', annotation: '애너테이션', macro: '매크로', declaration: '선언', part: '타입의 일부', tests: '테스트' };
+const kindOf = s => FORM[s.form] || (s.kind === 'class' ? '클래스' : KIND[s.kind]);
+const LINK = { import: D.summary.languages.every(l => l === 'c' || l === 'cpp') ? 'include' : 'import', call: '호출', inherit: TYPE === '타입' ? '상속·구현' : '상속' };
 
 const comps = index(D.components), files = index(D.files), syms = index(D.symbols);
 const inFile = group(D.symbols.filter(s => s.kind !== 'file'), s => s.file);
@@ -36,15 +43,22 @@ const nameOf = id => syms.has(id) ? symName(syms.get(id)) : id.includes('::') ? 
 const pathOf = id => { const s = syms.get(id) || files.get(id); return s ? (s.new || s.old || s).path || s.path || s.file : id.split('::')[0]; };
 
 const state = { level: 'components', mode: 'both', rest: null, tests: false, focus: null, pick: null, tab: 'sum' };
-const resting = () => state.rest ?? calm(state.level);         // until someone decides, small maps show what did not change too
+const resting = () => state.rest ?? calm();                    // until someone decides, unchanged code shows where there is room for it
 
 // -- what each level shows ----------------------------------------------------------------------------
 const BIG = 130;                       // boxes a person can still take in at once
-const calm = level => {
-  const ok = x => state.tests || !x.test, [nodes, edges] = { components: [D.components, D.component_edges], files: [D.files, D.file_edges], symbols: [D.symbols, D.symbol_edges] }[level];
-  const all = index(nodes);
-  return edges.filter(e => e.status === 'same' && ok(all.get(e.source)) && ok(all.get(e.target))).length <= { components: 45, files: 45, symbols: 90 }[level];
-};
+const READABLE = .6;                   // the scale down to which a map can be read without zooming
+const roomy = new Map();
+function calm() {
+  const key = JSON.stringify([state.level, state.tests, state.focus]);
+  if (!roomy.has(key)) {
+    state.rest = true; const all = scaleOf(graph());
+    state.rest = false; const few = scaleOf(graph());
+    state.rest = null;
+    roomy.set(key, all >= READABLE || all >= few * .97);
+  }
+  return roomy.get(key);
+}
 
 function componentLevel() {
   const ends = new Set(D.component_edges.filter(e => e.status !== 'same').flatMap(e => [e.source, e.target]));
@@ -55,7 +69,7 @@ function componentLevel() {
     if (t) lines.push(t);
     else lines.push(`파일 ${c.files.head || c.files.base}개`);
     if (c.leading.length) lines.push(c.leading.slice(0, 3).join(', '));
-    return { id: c.id, pick: ['component', c.id], group: c.id, sub: front(c.id), title: tail(c.id) || '(최상위)', lines, x: c, base: c.files.base > 0, head: c.files.head > 0 };
+    return { id: c.id, pick: ['component', c.id], group: c.id, sub: above(c.id), title: folder(c.id) || '(최상위)', lines, x: c, base: c.files.base > 0, head: c.files.head > 0 };
   });
   const has = new Set(list.map(c => c.id));
   const edges = D.component_edges.filter(e => has.has(e.source) && has.has(e.target) && (e.status !== 'same' || resting() && touched(e)))
@@ -114,9 +128,9 @@ function fileLevel() {
   const has = new Set(boxes.map(b => b.id));
   edges = edges.filter(e => has.has(e.source) && has.has(e.target)).map(e => ({ a: e.source, b: e.target, status: e.status, e, pick: ['file-edge', e] }));
   const moves = list.filter(f => has.has('old:' + f.id)).map(f => ({ a: 'old:' + f.id, b: f.id }));
-  return { groups: id => ({ id, pick: ['component', id], sub: front(id), title: tail(id) || '(최상위)', status: comps.get(id)?.status }), boxes, edges, moves };
+  return { groups: id => ({ id, pick: ['component', id], sub: above(id), title: folder(id) || '(최상위)', status: comps.get(id)?.status }), boxes, edges, moves };
 }
-const beyond = (path, component) => { const f = front(path).replace(/\/$/, ''); return f === component || !f.startsWith(component) ? '' : f.slice(component ? component.length + 1 : 0) + '/'; };
+const beyond = (path, component) => { const f = front(path).replace(/\/$/, ''); component = component.replace(/ ?\(테스트\)$/, ''); return f === component || !f.startsWith(component) ? '' : f.slice(component ? component.length + 1 : 0) + '/'; };
 
 function around(list, inside, edges) {
   const keep = new Set(list.filter(inside).map(x => x.id)), add = new Set();
@@ -186,7 +200,7 @@ function symbolLevel() {
   const label = id => { const f = files.get(id), p = f ? f.path : id; return { id, pick: ['file', id], sub: front(p), title: tail(p), status: f?.status }; };
   return { groups: label, boxes, edges, moves };
 }
-const nameFrom = s => { const sig = s.old?.signature || ''; const m = sig.match(/(?:def|class|func|fn|function)\s+(?:\([^)]*\)\s*)?([\w$~]+)/); return m ? m[1] : s.name; };
+const nameFrom = s => s.old_name || s.name;
 
 // -- layout -------------------------------------------------------------------------------------------------
 const ruler = document.createElement('canvas').getContext('2d');
@@ -214,11 +228,12 @@ function arrange(items, links, dir, gapX, gapY, goal) {
     const g = new dagre.graphlib.Graph({ multigraph: true });
     g.setGraph({ rankdir: dir, nodesep: gapY, ranksep: gapX, edgesep: 14 });
     g.setDefaultEdgeLabel(() => ({}));
-    for (const i of inside) g.setNode(i.id, { width: i.w, height: i.h });
-    for (const l of links) g.setEdge(l.a, l.b, { weight: l.weight || 1, minlen: 1 });
+    const key = new Map(inside.map((i, n) => [i.id, 'n' + n]));          // dagre stumbles over an empty name, which the top folder has
+    for (const i of inside) g.setNode(key.get(i.id), { width: i.w, height: i.h });
+    for (const l of links) g.setEdge(key.get(l.a), key.get(l.b), { weight: l.weight || 1, minlen: 1 });
     dagre.layout(g);
-    for (const i of inside) { const n = g.node(i.id); i.x0 = n.x - i.w / 2; i.y0 = n.y - i.h / 2; }
-    for (const e of g.edges()) routes.set(e.v + '\n' + e.w, g.edge(e).points.slice(1, -1));
+    for (const i of inside) { const n = g.node(key.get(i.id)); i.x0 = n.x - i.w / 2; i.y0 = n.y - i.h / 2; }
+    for (const l of links) routes.set(l.a + '\n' + l.b, g.edge(key.get(l.a), key.get(l.b)).points.slice(1, -1));
     w = Math.max(...inside.map(i => i.x0 + i.w)); h = Math.max(...inside.map(i => i.y0 + i.h));
   }
   if (loose.length) {
@@ -326,10 +341,16 @@ const world = $('world'), map = $('map');
 const drawn = new Map();
 let G = null, view = { x: 0, y: 0, k: 1 }, moved = false;
 
-function draw(keep) {
+function graph() {
   const key = JSON.stringify([state.level, resting(), state.tests, state.focus]);
   if (!drawn.has(key)) { const g = build(); g.cut = cut; drawn.set(key, g); }
-  G = drawn.get(key);
+  return drawn.get(key);
+}
+const room = () => ({ w: map.clientWidth, h: map.clientHeight, top: state.focus ? 60 : 16, low: $('key').offsetHeight + 22 });
+const scaleOf = g => { const r = room(); return g.w ? Math.min((r.w - 40) / g.w, (r.h - r.top - r.low) / g.h, 1.15) : 0; };
+
+function draw(keep) {
+  G = graph();
   const lines = $('lines').querySelector('g');
   const gone = x => ['base', 'head', 'both'].filter(m => m === 'both' ? false : !x[m]).map(m => 'no-' + m).join(' ');
   $('zones').replaceChildren(...G.zones.map(z => z.node = el('div', { class: `zone ${z.status || ''}`, style: `left:${z.x0}px;top:${z.y0}px;width:${z.w}px;height:${z.h}px` })));
@@ -362,7 +383,7 @@ function draw(keep) {
   if (!keep) fit();
   mark();
 }
-const hover = b => b.x && b.x.kind && b.x.kind !== 'file' ? `${KIND[b.x.kind]} ${symName(b.x)}` : b.x?.path || part(b.id || '');
+const hover = b => b.x && b.x.kind && b.x.kind !== 'file' ? `${kindOf(b.x)} ${symName(b.x)}` : b.x?.path || part(b.id || '');
 
 function place() { world.style.transform = `translate(${view.x}px,${view.y}px) scale(${view.k})`; }
 function fit() {
@@ -485,7 +506,7 @@ function summaryTab() {
     el('table', {}, el('thead', {}, el('tr', {}, ['', '추가', '삭제', '이동', '변경', '내용만'].map(h => el('th', { scope: 'col' }, h)))), el('tbody', {},
       row('컴포넌트', { added: count(parts, 'added'), removed: count(parts, 'removed'), modified: parts.filter(x => x.status === 'modified' && x.structural).length, body: parts.filter(weak).length }),
       row('컴포넌트 의존', { added: count(links, 'added'), removed: count(links, 'removed'), modified: count(links, 'changed') }),
-      row('파일', c.file || {}), row('클래스', c.class || {}), row('함수', c.function || {}))),
+      row('파일', c.file || {}), row(TYPE, c.class || {}), row('함수', c.function || {}))),
     el('p', { class: 'dim' }, tests.length ? `테스트는 표에서 뺐습니다. ${tests.join(' · ')}` : '테스트의 변경은 없습니다.'),
     kinds('check').length ? [el('h3', {}, '먼저 확인할 점'), kinds('check').map(show)] : null,
     kinds('note').length ? [el('h3', {}, '참고할 점'), kinds('note').map(show)] : null,
@@ -522,7 +543,7 @@ function listTab() {
   fill();
   return [box, holder];
 }
-const CHANGE = { moved: '다른 곳으로 옮김', renamed: '이름 변경', signature: '시그니처 변경', bases: '상위 클래스 변경', marks: '데코레이터·수식어 변경', body: '내용 변경' };
+const CHANGE = { moved: '다른 곳으로 옮김', renamed: '이름 변경', signature: '시그니처 변경', bases: '상위 타입 변경', marks: '데코레이터·수식어 변경', body: '내용 변경' };
 const changeText = s => s.status === 'added' ? '추가' : s.status === 'removed' ? '삭제' : (s.changes || []).map(c => CHANGE[c]).join(', ') || WORD[s.status];
 
 const wordsIn = text => text.match(/[\w$]+|\s+|[^\w\s]/g) || [];
@@ -558,8 +579,8 @@ function componentPane(c) {
   const line = other => e => [el('button', { class: 'link', onclick: () => choose(['component-edge', e], true) }, part(e[other])), el('span', { class: 'dim' }, ` ${counts(e) || (e.moved ? '파일 이동에 따른 변화' : '')}`)];
   return [
     el('h2', {}, tag(c), ' ', part(c.id)),
-    facts(`컴포넌트 · ${c.status === 'same' ? '바뀐 코드 없음' : c.status === 'added' ? '새로 생김' : c.status === 'removed' ? '없어짐' : c.structural ? '구조가 바뀜' : '내용만 바뀜'} · 파일 ${c.files.base}개 → ${c.files.head}개`, c.leading.length && ['많이 쓰이는 클래스: ', c.leading.map((n, i) => [i ? ', ' : '', code(n)])]),
-    inside.length ? el('div', { class: 'acts' }, el('button', { onclick: () => dive(['component', c.id]) }, '이 안의 파일 보기'), el('button', { onclick: () => { state.level = 'symbols'; state.focus = ['component', c.id]; refresh(); } }, '클래스·함수 보기')) : null,
+    facts(`컴포넌트 · ${c.status === 'same' ? '바뀐 코드 없음' : c.status === 'added' ? '새로 생김' : c.status === 'removed' ? '없어짐' : c.structural ? '구조가 바뀜' : '내용만 바뀜'} · 파일 ${c.files.base}개 → ${c.files.head}개`, c.leading.length && [`많이 쓰이는 ${TYPE}: `, c.leading.map((n, i) => [i ? ', ' : '', code(n)])]),
+    inside.length ? el('div', { class: 'acts' }, el('button', { onclick: () => dive(['component', c.id]) }, '이 안의 파일 보기'), el('button', { onclick: () => { state.level = 'symbols'; state.focus = ['component', c.id]; refresh(); } }, `${TYPE}·함수 보기`)) : null,
     ['file', 'class', 'function'].filter(k => c.counts[k]).map(k => el('p', {}, `${KIND[k]}: ${Object.entries(c.counts[k]).map(([s, n]) => `${words[s]} ${n}`).join(', ')}`)),
     linkList('쓰는 컴포넌트', uses, line('target')), linkList('이 컴포넌트를 쓰는 곳', used, line('source')),
     inside.length ? [el('h3', {}, `바뀐 파일 ${inside.length}`), el('ul', { class: 'list' }, inside.map(f => el('li', {}, tag(f), el('span', { class: 'grow' }, go2(['file', f.id], beyond(f.path, c.id) + tail(f.path)), f.old_path ? el('span', { class: 'dim' }, f.component === c.id ? ` 이전: ${f.old_path}` : ` 옮겨 감: ${f.path}`) : null))))] : null,
@@ -576,8 +597,8 @@ function filePane(f) {
     el('h2', {}, tag(f), ' ', el('span', { class: 'dim' }, front(f.path)), tail(f.path)),
     facts(`파일 · ${f.status === 'same' ? '그대로' : weak(f) ? '내용만 바뀜' : WORD[f.status]} · ${loc}`, f.old_path && `이전 경로: ${f.old_path}`, f.doc),
     el('div', { class: 'acts' }, out(inDiff(f.id), 'PR에서 보기'), f.status !== 'added' && out(blob('base', f.old_path || f.path), '변경 전 코드'), f.status !== 'removed' && out(blob('head', f.path), '변경 후 코드'),
-      inside.length ? el('button', { onclick: () => dive(['file', f.id]) }, '클래스·함수 보기') : null),
-    inside.length ? [el('h3', {}, `바뀐 클래스와 함수 ${inside.length}`), el('ul', { class: 'list' }, inside.map(s => el('li', {}, tag(s), el('span', { class: 'grow' }, go2(['symbol', s.id], code(symName(s))), el('span', { class: 'dim' }, ' ' + changeText(s))))))] : null,
+      inside.length ? el('button', { onclick: () => dive(['file', f.id]) }, `${TYPE}·함수 보기`) : null),
+    inside.length ? [el('h3', {}, `바뀐 ${TYPE}·함수 ${inside.length}`), el('ul', { class: 'list' }, inside.map(s => el('li', {}, tag(s), el('span', { class: 'grow' }, go2(['symbol', s.id], code(symName(s))), el('span', { class: 'dim' }, ' ' + changeText(s))))))] : null,
     linkList('쓰는 파일', uses, line('target')), linkList('이 파일을 쓰는 곳', used, line('source')),
     hidden > 0 ? el('p', { class: 'dim' }, `지도에 없는 파일 ${hidden}개도 이 파일을 씁니다.`) : null,
   ];
@@ -588,14 +609,16 @@ function symbolPane(s) {
   const a = s.old, b = s.new, signs = x => (x.variants || [x.signature]).join('\n');
   const [p, q] = a && b ? compared([...(a.marks || []), signs(a)].join('\n'), [...(b.marks || []), signs(b)].join('\n')) : [[a && [...(a.marks || []), signs(a)].join('\n')], [b && [...(b.marks || []), signs(b)].join('\n')]];
   const differ = a && b && (signs(a) !== signs(b) || (a.marks || []).join() !== (b.marks || []).join());
+  const bases = x => (x.bases || []).join(', ') || '없음';
   const uses = D.symbol_edges.filter(e => e.source === s.id), used = D.symbol_edges.filter(e => e.target === s.id && e.status !== 'same');
   const line = other => e => [go2(target(e[other]), code(nameOf(e[other]))), el('span', { class: 'dim' }, ` ${LINK[e.kind]}${e.inferred ? ', 타입으로 추정' : ''}`)];
   const inner = D.symbols.filter(m => m.parent === s.id && m.status !== 'same');
   const callers = s.callers || [];
   return [
     el('h2', {}, tag(s), ' ', code(symName(s))),
-    facts(`${KIND[s.kind]} · ${s.status === 'same' ? '그대로' : changeText(s)}`, (b || a).path, s.changes?.includes('moved') && `이전 위치: ${s.old_file ? a.path : ''}${s.old_file && s.old_parent ? ' ' : ''}${s.old_parent ? nameOf(s.old_parent) : ''}`, s.doc),
+    facts(`${kindOf(s)} · ${s.status === 'same' ? '그대로' : changeText(s)}`, (b || a).path, s.changes?.includes('moved') && `이전 위치: ${s.old_file ? a.path : ''}${s.old_file && s.old_parent ? ' ' : ''}${s.old_parent ? nameOf(s.old_parent) : ''}`, s.doc),
     differ ? [el('div', { class: 'sign' }, p), el('div', { class: 'sign' }, q)] : el('div', { class: 'sign' }, b ? q : p),
+    s.changes?.includes('bases') && signs(a) === signs(b) ? el('p', {}, '상위 타입: ', code(bases(a)), ' → ', code(bases(b))) : null,
     el('div', { class: 'acts' }, s.status !== 'same' ? out(inDiff(s.file, b ? 'head' : 'base', (b || a).line), 'PR에서 보기') : null, a ? out(blob('base', a.path, a.line, a.end), '변경 전 코드') : null, b ? out(blob('head', b.path, b.line, b.end), a ? '변경 후 코드' : '코드 보기') : null),
     inner.length ? [el('h3', {}, `바뀐 메서드 ${inner.length}`), el('ul', { class: 'list' }, inner.map(m => el('li', {}, tag(m), el('span', { class: 'grow' }, go2(['symbol', m.id], code(m.name)), el('span', { class: 'dim' }, ' ' + changeText(m))))))] : null,
     linkList('부르거나 물려받는 것', uses, line('target')),
@@ -683,13 +706,16 @@ addEventListener('keydown', e => { if (e.key === 'Escape' && state.pick) { state
 // -- start ---------------------------------------------------------------------------------------------------------------
 $('title').append(D.url ? el('a', { href: D.url, target: '_blank', rel: 'noopener' }, `${D.title} #${D.number}`) : D.title);
 $('meta').append(...[D.repo && el('span', {}, D.repo), el('span', {}, '변경 전 ', code(D.base.commit.slice(0, 7)), D.base.name ? ` (${D.base.name})` : ''), el('span', {}, '변경 후 ', code(D.head.commit.slice(0, 7)), D.head.name ? ` (${D.head.name})` : ''), D.author && el('span', {}, `작성자 ${D.author}`)].filter(Boolean));
+$('level').lastElementChild.textContent = `${TYPE}·함수`;
 $('key').append(...['added', 'removed', 'moved', 'modified'].map(s => el('span', {}, icon(s), WORD[s])), el('span', {}, icon('modified', true), '내용만'), el('span', { class: 'way' }, '화살표: 쓰는 쪽 → 쓰이는 쪽'));
 $('lines').querySelector('defs').append(...['same', 'added', 'removed', 'changed', 'move'].map(s => el('marker', { id: `m-${s}`, class: s, viewBox: '0 0 8 8', refX: 4, refY: 4, markerWidth: s === 'same' ? 7 : 9, markerHeight: s === 'same' ? 7 : 9, orient: 'auto', markerUnits: 'userSpaceOnUse' }, el('path', { d: 'M0 .6L7.4 4L0 7.4z' }))));
 
 const parts = D.components.filter(c => !c.test && c.status !== 'same');
 const shape = D.component_edges.some(e => !e.test && (e.status === 'added' || e.status === 'removed')) || parts.some(c => c.status !== 'modified');
 const changedSymbols = D.symbols.filter(s => !s.test && s.status !== 'same').length;
-state.level = shape || parts.length > 3 ? 'components' : changedSymbols && changedSymbols <= 90 ? 'symbols' : 'files';
+// The most detailed level that can still be read at once, unless the change is about the big picture.
+const readable = level => { state.level = level; return (level !== 'symbols' || changedSymbols) && scaleOf(graph()) >= READABLE; };
+state.level = shape || parts.length > 3 ? 'components' : ['symbols', 'files'].find(readable) || 'components';
 if (!parts.length && D.components.some(c => c.test && c.status !== 'same')) { state.tests = true; state.level = 'files'; }
 refresh();
 new ResizeObserver(() => { if (!moved && G) fit(); }).observe(map);

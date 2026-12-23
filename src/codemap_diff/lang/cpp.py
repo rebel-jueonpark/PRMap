@@ -46,6 +46,8 @@ BLANK = [
     re.compile(rb"\b(?:class|struct|union|enum(?:[ \t]+(?:class|struct))?)((?:[ \t]+" + CAPS + ARGS + rb")+)(?=\s+[A-Za-z_][\w:]*(?:[ \t]*<[^;{}\n]*>)?\s*(?:final\b\s*)?[:{])"),
     re.compile(rb"(?m)^[ \t]*(?:(?:static|inline|extern|constexpr|virtual|explicit|friend)[ \t]+)*(" + CAPS + ARGS + rb"(?:[ \t]+" + CAPS + ARGS + rb")*)(?=[ \t]+(?:[A-Za-z_][\w:]*(?:<[^;(){}\n]*>)?[ \t*&]+)+~?[A-Za-z_][\w:~]*[ \t]*\()"),
     re.compile(rb"\)(?:\s*const)?\s*((?:\b" + CAPS + ARGS + rb"[ \t]*)+)(?=\s*(?:[{;]|override\b|final\b|const\b|noexcept\b|->|=[ \t]*(?:0|default|delete)))"),
+    re.compile(rb"(?m)^[ \t]*(?:[A-Za-z_][\w:]*[ \t*&]+)?(" + CAPS + rb")(?=[ \t]+(?:[A-Za-z_]\w*[ \t]*(?:<[^;(){}\n]*>)?::)*([A-Za-z_]\w*)[ \t]*(?:<[^;(){}\n]*>)?::~?(?:\2|[a-z_]\w*)\()"),
+    re.compile(rb"(?m)^[ \t]*(" + CAPS + rb")(?=[ \t]+(?:explicit[ \t]+)?\w+\((?:[^(){};]|\((?:[^(){};]|\([^(){};]*\))*\)|\{\})*\)(?:\s*noexcept(?:\([^()]*\))?)?\s*:\s*[A-Za-z_][\w:]*(?:<[^;(){}]*>)?\s*[({])"),
     re.compile(rb"\w[ \t]+([A-Z][A-Z0-9_]*GUARDED_BY\([^()\n]*\))"),
     re.compile(rb'(?m)^[ \t]*[A-Z][A-Z0-9_]+\(([ \t]*"(?:[^"\\\n]|\\.)*"[^{};()\n]*)\)\s*\{'),       # TEST_CASE("name") {
     re.compile(rb"(<<<(?:[^>;]|>(?!>>))*>>>)"),                      # kernel<<<grid, block>>>(args)
@@ -497,7 +499,7 @@ class CppReader(Reader):
         path = node.child_by_field_name("path")
         if path is not None and path.type in ("string_literal", "system_lib_string"):
             text = self.text(path)
-            self.f.imports.append(Import(-1, text[1:-1], '"' if text[0] == '"' else "<", None, 0, node.start_point[0] + 1))
+            self.f.imports.append(Import(-1, text[1:-1], None, None, int(text[0] == '"'), node.start_point[0] + 1))
         self.cuts[scope].append((node.start_byte, node.end_byte))
 
     def on_call(self, node, scope):

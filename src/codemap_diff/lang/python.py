@@ -6,7 +6,7 @@ import re
 import tree_sitter_python
 from tree_sitter import Language, Parser, Query, QueryCursor
 
-from ..facts import Def, Facts, Import, Param, digest, one_line
+from ..facts import Def, Facts, Import, Param, digest, first_paragraph, one_line
 
 LANGUAGE = Language(tree_sitter_python.language())
 PARSER = Parser(LANGUAGE)
@@ -254,10 +254,7 @@ class _Reader:
         if node is None:
             return ""
         text = "".join(self.text(c) for c in node.named_children if c.type != "interpolation" and c.type == "string_content")
-        for line in text.strip().splitlines():
-            if line.strip():
-                return line.strip()[:240]
-        return ""
+        return first_paragraph(text.splitlines())
 
     # -- definitions ----------------------------------------------------------
     def define(self, node, scope) -> int:

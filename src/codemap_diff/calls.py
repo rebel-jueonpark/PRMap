@@ -17,12 +17,12 @@ def problem(params: list[Param], positional: int, keywords: list[str], bound: bo
     names = {p.name for p in params if p.kind in ("pos", "kw")}
     for k in keywords:
         if k in filled:
-            return f"인자 {k}이(가) 두 번 들어감"
+            return f"두 번 들어간 인자: {k}"
         if k not in names and not takes_any:
-            return f"없는 인자 {k}을(를) 넘김"
+            return f"없는 인자: {k}"
     for p in params:
         if p.kind in ("pos", "posonly", "kw") and not p.default and p.name not in filled and p.name not in keywords:
-            return f"필수 인자 {p.name}이(가) 빠짐"
+            return f"빠진 필수 인자: {p.name}"
     return None
 
 

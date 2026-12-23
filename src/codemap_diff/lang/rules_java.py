@@ -92,6 +92,15 @@ class JavaRules(Rules):
         parts = [p for p in imp.module.split(".") if not p[:1].isupper()]
         return ".".join(parts[:3]) or None
 
+    def public(self, path, d):
+        return "public" in d.sig.split("(")[0].split()
+
+    def address(self, path):
+        return self.linker.facts[path].package
+
+    def at(self, address, name):
+        return self.type("", address, name)
+
     def missing(self, path, imp):
         if imp.star or not self.owned(imp.module):
             return False

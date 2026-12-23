@@ -63,8 +63,10 @@ def match_nodes(base: Structure, head: Structure, renames: dict[str, str]) -> di
                 ranked.append((rank, -score, -_near(old["path"], new["path"]), old["id"], new["id"]))
 
             for new in by_name[old["name"]]:
-                score = _alike(base, old, head, new, words)
-                if min(size, _size(head, new)) < 12:
+                score, small = _alike(base, old, head, new, words), min(size, _size(head, new))
+                if small == 0:                                       # no code at all, as in an interface
+                    need = 1.0 if len(by_name[old["name"]]) == names_gone[old["name"]] == 1 and _signatures(old) == _signatures(new) else 2
+                elif small < 12:
                     need = 0.9                                       # tiny bodies look alike by chance
                 elif len(by_name[old["name"]]) == names_gone[old["name"]] == 1:
                     need = 0.3
@@ -76,11 +78,12 @@ def match_nodes(base: Structure, head: Structure, renames: dict[str, str]) -> di
                 for new in by_body[old["_body"]]:
                     if new["id"] not in seen:
                         offer(new, 1, 1.0)
-            if size >= 15 and few:
+            if size >= 6 and few:
                 for new in come:
-                    if new["id"] in seen or _size(head, new) < 15:
+                    small = min(size, _size(head, new))
+                    if new["id"] in seen or small < (6 if new["parent"] == home else 15):
                         continue
-                    need = 0.75 if new["parent"] == home else 0.6 if old["kind"] == "class" else 0.85
+                    need = 0.75 if new["parent"] == home else 0.85 if old["kind"] != "class" else 0.6 if small >= 60 else 0.8
                     if _may_reach(base, old, head, new, words, need):
                         score = _alike(base, old, head, new, words)
                         if score >= need:
@@ -189,11 +192,13 @@ class Comparison:
                     changes.append("moved")
                 if old["name"] != new["name"]:
                     changes.append("renamed")
-                if _signatures(old) != _signatures(new):
+                if old["kind"] == "class" and bases_of(self.base, old) != bases_of(self.head, new):
+                    changes.append("bases")
+                elif _signatures(old) != _signatures(new):
                     only_name = "renamed" in changes and _signatures(old, new["name"]) == _signatures(new)
                     if not only_name:
-                        changes.append("bases" if old["kind"] == "class" and _bases(self.base, old) != _bases(self.head, new) else "signature")
-                if old.get("marks", []) != new.get("marks", []):
+                        changes.append("signature")
+                if _marks(old) != _marks(new):
                     changes.append("marks")
                 if old["_body"] != new["_body"]:
                     changes.append("body")
@@ -245,5 +250,13 @@ def _signatures(node, name=None):
     return sorted(sigs)
 
 
-def _bases(s, node):
-    return [t for p, i in node["_def"] for t in s.facts[p].defs[i].base_text]
+def _marks(node):
+    """Decorators, annotations and the like. Words such as `static` stand in the signature already."""
+    said = {w for s in node.get("variants") or [node["signature"]] for w in s.split()}
+    return [m for m in node.get("marks", ()) if m not in said]
+
+
+def bases_of(s, node):
+    """What a type extends or implements, as written. Rust says it in separate blocks, whose order means nothing."""
+    found = [t for p, i in node["_def"] for t in s.facts[p].defs[i].base_text]
+    return sorted(found) if node["lang"] == "rust" else found

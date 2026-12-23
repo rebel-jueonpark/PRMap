@@ -11,7 +11,7 @@ from collections import defaultdict
 
 from tree_sitter import Parser, Query, QueryCursor
 
-from ..facts import Def, Facts, digest, one_line
+from ..facts import Def, Facts, digest, first_paragraph, one_line
 
 NOT_DOC = re.compile(r"^(@|eslint|ts-|prettier|istanbul|nolint|clang-format|go:|\+build|region|endregion|#|={3,}|-{3,}|\*{3,}|/{3,}|TODO|FIXME)")
 LEGAL = re.compile(r"copyright|licen[sc]e|spdx|all rights reserved", re.I)
@@ -63,11 +63,8 @@ class Reader:
 
     @staticmethod
     def first_line(text) -> str:
-        for line in text.splitlines():
-            line = MARGIN.sub("", line).strip()
-            if line and not NOT_DOC.match(line):
-                return line[:240]
-        return ""
+        lines = [MARGIN.sub("", line).strip() for line in text.splitlines()]
+        return first_paragraph([line for line in lines if not NOT_DOC.match(line)])
 
     def file_doc(self, root) -> str:
         text = ""

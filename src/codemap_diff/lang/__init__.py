@@ -22,6 +22,15 @@ CONFIGS = {"go.mod", "Cargo.toml", "package.json", "tsconfig.json", "jsconfig.js
 _loaded: dict[str, object] = {}
 
 
+LABELS = dict.fromkeys((".js", ".jsx", ".mjs", ".cjs"), "javascript") | {".c": "c"}      # shown as languages of their own
+
+
+def label_of(path: str, plain_c: bool = False) -> str | None:
+    """The language people would name for a file. `plain_c`: the headers belong to C, not to C++."""
+    ending = path[path.rfind("."):].lower()
+    return "c" if plain_c and ending == ".h" else LABELS.get(ending) or language_of(path)
+
+
 def language_of(path: str) -> str | None:
     dot = path.rfind(".")
     return EXTENSIONS.get(path[dot:].lower()) if dot > path.rfind("/") else None

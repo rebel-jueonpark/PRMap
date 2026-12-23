@@ -151,9 +151,17 @@ class ScriptReader(Reader):
             prev = prev.prev_sibling
         return [one_line(bytes(self.clean[d.start_byte:d.end_byte]), 200) for d in found]
 
-    def exported(self, outer, name):
-        if outer.type == "export_statement" and any(c.type == "default" for c in outer.children) and name != "default":
-            self.set(-1, "default", "v", ("n", name))
+    def exported(self, node, index):
+        """An exported definition says so in its signature: that is what other files may rely on."""
+        up = node.parent
+        while up is not None and up.type in ("lexical_declaration", "variable_declaration", "ambient_declaration"):
+            up = up.parent
+        if up is None or up.type != "export_statement":
+            return
+        d, default = self.f.defs[index], any(c.type == "default" for c in up.children)
+        d.sig = ("export default " if default else "export ") + d.sig
+        if default and d.name != "default":
+            self.set(-1, "default", "v", ("n", d.name))
 
     def on_class(self, node, scope):
         name = node.child_by_field_name("name")
@@ -187,7 +195,7 @@ class ScriptReader(Reader):
             for part in [clause, *clause.named_children] if clause.type == "class_heritage" else [clause]:
                 if part.type in ("extends_clause", "implements_clause", "extends_type_clause"):
                     self.extend(d, [c for c in part.named_children if c.type != "type_arguments"])
-        self.exported(outer, name)
+        self.exported(node, index)
         return index
 
     def extend(self, d, nodes):
@@ -208,7 +216,7 @@ class ScriptReader(Reader):
         text = self.text(name) if name is not None else "default"
         index = self.define(node, text, "function", scope, outer=outer, body=node.child_by_field_name("body"))
         self.finish_function(node, index)
-        self.exported(outer, text)
+        self.exported(node, index)
         return index
 
     def on_method(self, node, scope):
@@ -241,7 +249,9 @@ class ScriptReader(Reader):
         if name is None or name.type != "identifier" or self.sealed(scope):       # declare module "x" describes something outside
             return None
         up = node.parent
-        return self.define(node, self.text(name), "class", scope, outer=up if up.type in ("expression_statement", "export_statement") else node, body=node.child_by_field_name("body"), form="namespace")
+        index = self.define(node, self.text(name), "class", scope, outer=up if up.type in ("expression_statement", "export_statement") else node, body=node.child_by_field_name("body"), form="namespace")
+        self.exported(node, index)
+        return index
 
     def on_field(self, node, scope):
         name = node.child_by_field_name("name")
@@ -273,6 +283,7 @@ class ScriptReader(Reader):
         ):
             index = self.define(node, self.text(name), "class", scope, outer=self.wrap(node), body=value, form="object")
             self.objects[index] = value.id
+            self.exported(node, index)
             return index
         if fn is not None and top:
             kind = "class" if fn.type == "class" else "function"
@@ -282,6 +293,7 @@ class ScriptReader(Reader):
             self.seen.add(fn.id)
             if kind == "function":
                 self.finish_function(fn, index)
+            self.exported(node, index)
             return index
         if hint is not None:
             self.pattern(scope, name, "t", self.tx(hint))
@@ -401,6 +413,7 @@ class ScriptReader(Reader):
                 for p in right.named_children:
                     if p.type == "shorthand_property_identifier":
                         self.set(-1, self.text(p), "v", ("n", self.text(p)))
+                        self.f.uses.append(("export", self.text(p), node.start_point[0] + 1))
                     elif p.type == "pair" and self.ex(p.child_by_field_name("value")):
                         self.set(-1, self.text(p.child_by_field_name("key")), "v", self.ex(p.child_by_field_name("value")))
             elif self.ex(right):
@@ -417,6 +430,7 @@ class ScriptReader(Reader):
         outer = node.parent if node.parent.type == "expression_statement" else node
         index = self.define(node, name, "function", -1, outer=outer, body=fn.child_by_field_name("body"))
         self.seen.add(fn.id)
+        self.f.uses.append(("export", name, node.start_point[0] + 1))
         self.finish_function(fn, index)
         return index
 
@@ -514,8 +528,10 @@ class ScriptReader(Reader):
                 known_as = self.text(alias) if alias is not None else name
                 if module is not None:
                     self.f.imports.append(Import(scope, module, name, known_as, 0, line, typing, reexport=True))
-                elif known_as != name:
-                    self.set(-1, known_as, "v", ("n", name))
+                else:
+                    self.f.uses.append(("export", name, line))
+                    if known_as != name:
+                        self.set(-1, known_as, "v", ("n", name))
         value = node.child_by_field_name("value")
         if value is not None and value.type not in FUNCTIONS and value.type != "class":
             self.set(-1, "default", "v", self.ex(value))

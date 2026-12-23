@@ -20,8 +20,8 @@ def headline(d: dict) -> list[str]:
         first = plus[0] if plus else minus[0]
         out.append(f"원래 있던 컴포넌트 사이의 의존 {', '.join(what)} (예: `{label(first['source'])}` → `{label(first['target'])}`)")
 
-    pieces = []
-    for level, noun in (("file", "파일"), ("class", "클래스"), ("function", "함수")):
+    pieces, types = [], class_noun(s.get("form", "") for s in d["symbols"] if s["kind"] == "class" and not s["test"] and s["status"] != "same")
+    for level, noun in (("file", "파일"), ("class", types), ("function", "함수")):
         n = code.get(level, {})
         words = [f"{n[k]}개 {verb}" for k, verb in (("added", "추가"), ("removed", "삭제"), ("moved", "이동"), ("renamed", "이름 변경")) if n.get(k)]
         if words:
@@ -30,12 +30,14 @@ def headline(d: dict) -> list[str]:
         out.append("; ".join(pieces))
     changed = [s for s in d["symbols"] if not s["test"] and s["status"] in ("modified", "moved") and "signature" in s.get("changes", ())]
     if changed:
-        callers = {a for s in changed for a, _line in s.get("callers", ())}
-        out.append(f"시그니처가 바뀐 함수 {len(changed)}개" + (f", 부르는 곳 {len(callers)}곳" if callers else ""))
+        functions = [s for s in changed if s["kind"] != "class"]
+        callers = {a for s in functions for a, _line in s.get("callers", ())}
+        words = [f"{noun} {n}개" for noun, n in (("함수", len(functions)), (types, len(changed) - len(functions))) if n]
+        out.append(f"시그니처가 바뀐 {', '.join(words)}" + (f"; 바뀐 함수를 부르는 곳 {len(callers)}곳" if callers else ""))
     if not out:
         n = code.get("function", {}).get("body", 0) + code.get("class", {}).get("body", 0)
         if n:
-            out.append(f"구조는 그대로이고 함수와 클래스 {n}개의 내용만 바뀌었습니다")
+            out.append(f"구조는 그대로이고 함수와 {types} {n}개의 내용만 바뀌었습니다")
         elif code.get("file"):
             out.append("구조는 그대로이고 파일 안의 다른 코드만 바뀌었습니다")
         elif d["summary"]["test"].get("file"):
@@ -43,6 +45,11 @@ def headline(d: dict) -> list[str]:
         else:
             out.append("구조를 읽을 수 있는 파일은 바뀌지 않았습니다")
     return out
+
+
+def class_noun(forms) -> str:
+    """Go and Rust have no classes; there, and where languages meet, the word is type."""
+    return "타입" if set(forms) - {"", "class"} else "클래스"
 
 
 def label(id_: str) -> str:

@@ -56,6 +56,22 @@ class Rules:
         """True when the import points into this repository but nothing is there."""
         return False
 
+    def spell(self, imp) -> str:
+        """An import the way it stands in the code."""
+        return imp.module + (f".{imp.name}" if imp.name else "")
+
+    # What other code may rely on: names that are public, at the place where others look for them.
+    def public(self, path, d) -> bool:
+        return not d.name.startswith("_")
+
+    def address(self, path):
+        """What a file is to those who import from it. Moving it matters only when this changes."""
+        return path
+
+    def at(self, address, name):
+        """What is found under a name at an address."""
+        return self.linker.module_name(address, name) if address in self.linker.facts else None
+
 
 def files_of(value):
     return [value[1]] if value and value[0] in "MDI" else []
@@ -128,7 +144,7 @@ class PythonRules(Rules):
                 return out
             d = posixpath.dirname(d)
 
-    def at(self, base, parts):
+    def beside(self, base, parts):
         """A module below a directory."""
         target = "/".join([p for p in (base, *parts) if p])
         for p in (f"{target}.py", f"{target}/__init__.py", f"{target}.pyi", f"{target}/__init__.pyi") if parts else (f"{base}/__init__.py", f"{base}/__init__.pyi"):
@@ -148,14 +164,14 @@ class PythonRules(Rules):
             base = here
             for _ in range(level - 1):
                 base = posixpath.dirname(base)
-            return self.at(base, [p for p in module.split(".") if p])
+            return self.beside(base, [p for p in module.split(".") if p])
         found = [(r, v) for r, v in self.index.get(module, ()) if r in self.installable or path.startswith(r + "/")]
         if found:
             return max(found, key=lambda rv: (rv[1][0] == "M", closeness(rv[1][1], path)))[1]
         if here not in self.packages and module.split(".")[0] not in self.STDLIB:
-            beside = self.at(here, module.split("."))
-            if beside and beside[1] != here:
-                return beside
+            near = self.beside(here, module.split("."))
+            if near and near[1] != here:
+                return near
         return None
 
     def inside(self, path, module):
@@ -189,11 +205,11 @@ class PythonRules(Rules):
 
     def submodule(self, path, name):
         if posixpath.basename(path).startswith("__init__."):
-            return self.at(posixpath.dirname(path), [name])
+            return self.beside(posixpath.dirname(path), [name])
         return None
 
     def package_member(self, value, name):
-        return self.at(value[1], [name])
+        return self.beside(value[1], [name])
 
     def beyond(self, path, name, seen=None):
         found = self.submodule(path, name)
@@ -218,6 +234,9 @@ class PythonRules(Rules):
             return None
         head = imp.module.split(".")[0]
         return None if head in self.STDLIB or head == "__future__" else head
+
+    def spell(self, imp):
+        return "." * imp.level + imp.module + (f"{'.' if imp.module else ''}{imp.name}" if imp.name else "")
 
     def missing(self, path, imp):
         if imp.star:

@@ -128,25 +128,35 @@ class TypeScriptRules(Rules):
 
     def in_package(self, folder, data, rest):
         """The source file behind another package of the same repository."""
+        exports, named = data.get("exports"), []
+        if isinstance(exports, dict) and any(k.startswith(".") for k in exports):
+            want, best = f"./{rest}" if rest else ".", ""
+            for key, value in exports.items():
+                head, star, end = key.partition("*")
+                fits = key == want or star and len(want) >= len(head) + len(end) and want.startswith(head) and want.endswith(end)
+                if fits and len(key) > len(best):
+                    best, named = key, [(value, want[len(head): len(want) - len(end)] if star else "")]
+        elif not rest:
+            named.append((exports, ""))
+        if not rest:
+            named += [(data.get(k), "") for k in ("source", "types", "module", "main")]
         tries = []
-        if rest:
-            tries += [f"src/{rest}", rest]
-        else:
-            entry = data.get("exports")
-            entry = entry.get(".", entry) if isinstance(entry, dict) else entry
-            named = [entry, data.get("source"), data.get("types"), data.get("module"), data.get("main")]
-            while named:
-                e = named.pop(0)
-                if isinstance(e, dict):
-                    named = list(e.values()) + named
-                elif isinstance(e, str):
-                    e = posixpath.normpath(e)
-                    for built in ("dist/", "lib/", "build/", "out/"):
-                        if e.startswith(built):
-                            source = re.sub(r"(\.d)?\.[cm]?[jt]sx?$", "", e[len(built):])
-                            tries += [f"src/{source}", source]
-                    tries.append(e)
-            tries += ["src/index", "index", "src/main"]
+        while named:
+            e, middle = named.pop(0)
+            if isinstance(e, dict):
+                named = [(x, middle) for x in e.values()] + named
+            elif isinstance(e, list):
+                named = [(x, middle) for x in e] + named
+            elif isinstance(e, str):
+                e = posixpath.normpath(e.replace("*", middle))
+                for built in ("dist/", "lib/", "build/", "out/"):
+                    if e.startswith(built):                  # built/types/a.d.ts comes from src/a.ts, a.ts or, in a workspace, ../a.ts
+                        parts = re.sub(r"(\.d)?\.[cm]?[jt]sx?$", "", e[len(built):]).split("/")
+                        for k in range(min(len(parts), 3)):
+                            source = "/".join(parts[k:])
+                            tries += [f"src/{source}", source, *([f"../{source}"] if len(parts) - k > 1 else [])]
+                tries.append(e)
+        tries += [f"src/{rest}", rest] if rest else ["src/index", "index", "src/main"]
         for t in tries:
             hit = self.file(self.join(folder, t))
             if hit:
@@ -196,6 +206,12 @@ class TypeScriptRules(Rules):
         if imp.name in (None, "module.exports", "default") or target not in self.linker.facts or self.linker.facts[target].error:
             return False
         return self.importing(path, imp) is None and not self.open_ended(target)
+
+    def spell(self, imp):
+        return f"{imp.name} ({imp.module})" if imp.name and imp.name != "module.exports" else imp.module
+
+    def public(self, path, d):
+        return d.sig.startswith("export ") or any(kind == "export" and name == d.name for kind, name, _ in self.linker.facts[path].uses)
 
     def open_ended(self, target, depth=0):
         """Whether a module passes on names that cannot be listed."""

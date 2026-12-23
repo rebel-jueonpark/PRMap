@@ -22,6 +22,7 @@ Bindings say what a local name or an attribute stands for: ("t", type), ("v", va
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 
 
@@ -61,7 +62,7 @@ class Import:
     module: str
     name: str | None     # None: the module itself is bound
     alias: str | None    # the local name; None when nothing is bound
-    level: int = 0       # leading dots of a relative Python import
+    level: int = 0       # leading dots of a relative Python import; 1 for a C include in quotes
     line: int = 0
     typing: bool = False  # only needed by the type checker
     star: bool = False
@@ -83,6 +84,29 @@ class Facts:
     body: str = ""                                   # hash of the code outside every definition
     error: bool = False                              # the parser had to skip over something
     uses: list[tuple] = field(default_factory=list)  # (package name, member, line), where imports name whole packages
+
+
+SECTION = re.compile(
+    r"^((args|arguments|parameters|params|returns?|raises|throws|yields|examples?|notes?|attributes|usage|see also|warnings?)\s*:?$|"
+    r":\w+|[@\\](param|returns?|throws|brief\b(?!.)|see|since|example|code)|>>>|```|~~~|[-=~*#]{3,}|[-*•]\s|\d+[.)]\s|\.\. )", re.I
+)
+
+
+def first_paragraph(lines, limit: int = 220) -> str:
+    """What a comment says first, on one line. A long text is cut after a sentence."""
+    words = []
+    for line in lines:
+        line = line.strip()
+        if not line or SECTION.match(line):
+            if words:
+                break
+            continue
+        words.append(line)
+    text = " ".join(" ".join(words).split())
+    if len(text) <= limit:
+        return text
+    ends = [m.end() for m in re.finditer(r"[.!?](?=\s)|[。！？]", text[:limit])]
+    return text[:ends[-1]] if ends and ends[-1] > 30 else text[:limit].rsplit(" ", 1)[0] + "…"
 
 
 def digest(data: bytes) -> str:
