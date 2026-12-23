@@ -4,6 +4,7 @@ from __future__ import annotations
 from importlib import import_module
 
 from .rules import PythonRules
+from .rules_cpp import CppRules
 from .rules_go import GoRules
 from .rules_java import JavaRules
 from .rules_rust import RustRules
@@ -13,9 +14,10 @@ EXTENSIONS = {
     ".py": "python", ".pyi": "python",
     **dict.fromkeys((".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"), "typescript"),
     ".go": "go", ".java": "java", ".rs": "rust",
+    **dict.fromkeys((".c", ".h", ".cc", ".cpp", ".cxx", ".c++", ".hh", ".hpp", ".hxx", ".h++", ".ipp", ".inl", ".tpp", ".cu", ".cuh"), "cpp"),
 }
-ADAPTERS = {"python": "python", "typescript": "typescript", "go": "go", "java": "java", "rust": "rust"}
-RULES = {"python": PythonRules, "typescript": TypeScriptRules, "go": GoRules, "java": JavaRules, "rust": RustRules}
+ADAPTERS = {"python": "python", "typescript": "typescript", "go": "go", "java": "java", "rust": "rust", "cpp": "cpp"}
+RULES = {"python": PythonRules, "typescript": TypeScriptRules, "go": GoRules, "java": JavaRules, "rust": RustRules, "cpp": CppRules}
 CONFIGS = {"go.mod", "Cargo.toml", "package.json", "tsconfig.json", "jsconfig.json"}
 _loaded: dict[str, object] = {}
 

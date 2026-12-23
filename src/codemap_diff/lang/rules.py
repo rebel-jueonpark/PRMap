@@ -14,6 +14,7 @@ class Rules:
     implicit_this = False
     methods_apart = False            # methods have names of their own: a field or variable called the same does not hide them
     constructors = False             # a method named like its class is the constructor
+    spaces = False                   # what a name means depends on the namespace around it
     handed_on: frozenset = frozenset()   # methods of wrappers that give what is inside: shared.lock()
     call_hooks: tuple[str, ...] = ()
 
@@ -26,6 +27,10 @@ class Rules:
     def importing(self, path, imp, seen=None):
         """The value an import binds, or None when it cannot be found."""
         return None
+
+    def outer_name(self, path, scope, name):
+        """A name that nothing around a place explains."""
+        return self.linker.module_name(path, name)
 
     def beyond(self, path, name, seen=None):
         """Top-level names visible without an import: same package, included headers."""

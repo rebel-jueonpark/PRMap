@@ -82,7 +82,7 @@ class Reader:
     # -- walking -------------------------------------------------------------------------------
     def read(self, parser: Parser, query: Query) -> Facts:
         f, src = self.f, self.src
-        root = parser.parse(src).root_node
+        root = parser.parse(self.prepared(src)).root_node
         f.error = root.has_error
         found = QueryCursor(query).captures(root)
         clean = bytearray(src)
@@ -113,6 +113,10 @@ class Reader:
         f.body = digest(self.without(0, len(src), self.cuts[-1]))
         return f
 
+    def prepared(self, src: bytes) -> bytes:
+        """The code as the parser gets it, at the same positions."""
+        return src
+
     def start(self, root):
         """Before the first node."""
 
@@ -132,7 +136,8 @@ class Reader:
         if sig is None:
             head = bytes(self.clean[node.start_byte: head_end or (body.start_byte if body else node.end_byte)])
             sig = one_line(OPENING.sub(b"", head))
-        d = Def(name, kind, scope, node.start_point[0] + 1, outer.end_point[0] + 1, sig, self.doc_before(outer), marks=tuple(marks), form=form)
+        end = outer.end_point[0] + (outer.end_point[1] > 0)
+        d = Def(name, kind, scope, node.start_point[0] + 1, end, sig, self.doc_before(outer), marks=tuple(marks), form=form)
         index = len(self.f.defs)
         self.f.defs.append(d)
         self.bodies.append([(body.start_byte, body.end_byte)] if body else [])

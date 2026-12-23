@@ -107,7 +107,7 @@ class Linker:
         f = self.facts[path]
         rule = self.rules[f.lang]
         named = self.imported[path]
-        inner, cls = True, None
+        inner, start = True, scope
         while scope >= 0:
             d = f.defs[scope]
             opened = d.form in OPEN                  # a block that only holds definitions
@@ -124,11 +124,9 @@ class Linker:
                         found = self.class_member(path, scope, name)
                         if found:
                             return found
-            if d.kind == "class" and cls is None:
-                cls = scope
             inner = False
             scope = d.parent
-        return self.module_name(path, name)
+        return rule.outer_name(path, start, name)
 
     def module_name(self, path, name, seen=None):
         """A name at the top level of a file, following re-exports."""
@@ -294,7 +292,7 @@ class Linker:
         """A name in type position. A class body or parameter of the same name does not hide a type."""
         value = self.value(path, scope, expr)
         if (value is None or value == UNKNOWN or value[0] in "IsC") and expr[0] == "n":
-            value = self.module_name(path, expr[1])
+            value = self.rule(path).outer_name(path, scope, expr[1])
         return value
 
     def element(self, value):
@@ -355,6 +353,11 @@ class Linker:
         for p, k in order[1:] if skip else order:
             j = self.members.get((p, k), {}).get(name)
             if j is not None and (call or not apart or self.facts[p].defs[j].kind != "method"):
+                if self.facts[p].defs[j].form == "declaration":      # its code may stand in another file
+                    for q, m in self.parts.get((p, k), ()):
+                        n = self.members.get((q, m), {}).get(name)
+                        if n is not None and self.facts[q].defs[n].form != "declaration":
+                            return ("D", q, n)
                 return ("D", p, j)
         return self.field(path, i, name, skip)
 
@@ -398,11 +401,12 @@ class Linker:
 
     def bases(self, path, i):
         d = self.facts[path].defs[i]
-        out = []
+        out, scope = [], i if self.rule(path).spaces else d.parent
         for expr in d.bases:
-            if expr[0] == "g" and expr[1][-1] in WRAPPERS and expr[2] and expr[2][0] and not self.type_name(path, d.parent, expr[1]):
-                expr = expr[2][0]                    # type Shared = Arc<Foo>
-            value = self.type_name(path, d.parent, expr[1] if expr[0] == "g" else expr)
+            if expr[0] == "g" and expr[1][-1] in WRAPPERS and expr[2] and expr[2][0]:
+                own = self.type_name(path, scope, expr[1])
+                expr = expr if own and own[0] == "D" else expr[2][0]          # type Shared = Arc<Foo>
+            value = self.type_name(path, scope, expr[1] if expr[0] == "g" else expr)
             if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind == "class" and (value[1], value[2]) != (path, i):
                 out.append((value[1], value[2]))
         return out
@@ -428,7 +432,7 @@ class Linker:
             if d.returns:
                 if d.returns == ("n", "Self") and d.parent >= 0:
                     return ("I", path, d.parent)
-                return self.instance(path, d.parent, d.returns)
+                return self.instance(path, i if self.rule(path).spaces else d.parent, d.returns)
             return None
         if tag == "K":
             _, box, name = value
