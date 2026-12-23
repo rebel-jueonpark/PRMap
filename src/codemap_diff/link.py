@@ -1,0 +1,397 @@
+"""Links the facts of single files into one graph: who imports, extends and calls whom.
+
+Only links that can be justified from the code are made. A call whose receiver is unknown is
+counted as unresolved instead of being matched by name, so an edge in the result means
+"this name leads there" ("exact") or "the declared or assigned type leads there" ("inferred").
+
+Values used while following names:
+
+    ("M", path)              a file seen as a module
+    ("P", dir)               a directory seen as a package
+    ("X", name)              something outside the repository
+    ("D", path, i)           a definition: the class or function itself
+    ("I", path, i)           an instance of a class, known from a type or an assignment
+    ("s", path, i)           the receiver inside its own class (self, this)
+    ("U", path, i)           super() inside a class
+    ("C", kind, expr, path, scope)   a container; kind and expr describe its elements
+    ("K", container, name)   a method of a container
+    ("?",)                   a name that exists but about which nothing is known
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from .facts import Def, Facts
+
+UNKNOWN = ("?",)
+LISTS = {
+    "list", "List", "Sequence", "MutableSequence", "Iterable", "Iterator", "Collection", "set", "Set", "frozenset", "FrozenSet",
+    "AbstractSet", "MutableSet", "tuple", "Tuple", "deque", "Deque", "AsyncIterator", "AsyncIterable", "AsyncGenerator", "Generator",
+    "Queue", "Array", "ReadonlyArray", "ReadonlySet", "Vec", "VecDeque", "HashSet", "BTreeSet", "vector", "array", "span", "ArrayRef",
+    "SmallVector", "SmallVectorImpl", "[]", "ArrayList", "LinkedList", "Stream", "ModuleList", "chan",
+}
+MAPS = {
+    "dict", "Dict", "Mapping", "MutableMapping", "defaultdict", "OrderedDict", "Map", "ReadonlyMap", "WeakMap", "Record", "HashMap", "BTreeMap",
+    "map", "unordered_map", "DenseMap", "StringMap", "TreeMap", "LinkedHashMap", "ConcurrentHashMap", "WeakValueDictionary", "ModuleDict", "IndexMap",
+}
+WRAPPERS = {
+    "Promise", "PromiseLike", "Readonly", "Partial", "Required", "NonNullable", "Option", "Box", "Arc", "Rc", "RefCell", "Cell", "Mutex",
+    "RwLock", "Result", "Pin", "Cow", "unique_ptr", "shared_ptr", "weak_ptr", "optional", "reference_wrapper", "Optional", "CompletableFuture",
+    "Coroutine", "ref", "RefObject", "MutableRefObject", "OwningOpRef", "MutexGuard", "Weak", "OnceCell", "OnceLock", "LazyLock", "atomic",
+}
+TAKE_ONE = {
+    "get", "pop", "popleft", "popitem", "setdefault", "at", "first", "last", "find", "shift", "peek", "front", "back", "poll", "next", "unwrap",
+    "expect", "get_mut", "entry", "or_insert", "or_insert_with", "or_default", "pop_front", "pop_back", "first_mut", "last_mut", "iter_mut_next",
+}
+SAME = {"values", "copy", "filter", "slice", "sort", "reverse", "iter", "iter_mut", "into_iter", "values_mut", "clone", "to_vec", "as_ref", "as_mut", "rev", "stream", "collect"}
+
+
+class Linker:
+    def __init__(self, facts: dict[str, Facts], files, rules, configs=None):
+        """`files` is every path in the repository; `rules` maps a language to its import rules."""
+        self.facts = facts
+        self.files = files
+        self.configs = configs or {}
+        self.rules = {lang: make(self) for lang, make in rules.items()}
+        self.ids: dict[str, list[str]] = {}
+        self.top: dict[str, dict[str, int]] = {}
+        self.members: dict[tuple[str, int], dict[str, int]] = defaultdict(dict)
+        self.imported: dict[str, dict[tuple[int, str], list]] = {}
+        self.stars: dict[str, list] = {}
+        self._mro: dict = {}
+        self._memo: dict = {}
+        self._busy: set = set()
+        for path, f in facts.items():
+            ids, top = [], {}
+            for i, d in enumerate(f.defs):
+                if d.parent < 0:
+                    ids.append(f"{path}::{d.name}")
+                    top[d.name] = i
+                else:
+                    ids.append(f"{ids[d.parent]}.{d.name}")
+                    self.members[(path, d.parent)][d.name] = i
+            self.ids[path], self.top[path] = ids, top
+            named, stars = defaultdict(list), []
+            for imp in f.imports:
+                if imp.star:
+                    stars.append(imp)
+                elif imp.alias:
+                    named[(imp.scope, imp.alias)].append(imp)
+            self.imported[path], self.stars[path] = named, stars
+        for rule in self.rules.values():
+            rule.prepare()
+
+    # -- names ----------------------------------------------------------------
+    def rule(self, path):
+        return self.rules[self.facts[path].lang]
+
+    def name(self, path, scope, name):
+        """What `name` means at this place, or None when it is defined nowhere in sight."""
+        f = self.facts[path]
+        rule = self.rules[f.lang]
+        named = self.imported[path]
+        inner, cls = True, None
+        while scope >= 0:
+            d = f.defs[scope]
+            if d.kind != "class" or inner or rule.class_scope_visible:
+                hit = f.binds.get((scope, name))
+                if hit:
+                    return self.first(path, scope, hit) or UNKNOWN
+                for imp in named.get((scope, name), ()):
+                    value = self.binding(path, imp)
+                    if value:
+                        return value
+                if d.kind == "class":
+                    if inner or rule.implicit_this:
+                        found = self.class_member(path, scope, name)
+                        if found:
+                            return found
+            if d.kind == "class" and cls is None:
+                cls = scope
+            inner = False
+            scope = d.parent
+        return self.module_name(path, name)
+
+    def module_name(self, path, name, seen=None):
+        """A name at the top level of a file, following re-exports."""
+        key = (path, name)
+        if key in self._memo:
+            return self._memo[key]
+        seen = seen or set()
+        if key in seen:
+            return None
+        seen.add(key)
+        value = self._module_name(path, name, seen)
+        if len(seen) == 1 or value:
+            self._memo[key] = value
+        return value
+
+    def _module_name(self, path, name, seen):
+        i = self.top[path].get(name)
+        if i is not None:
+            return ("D", path, i)
+        f = self.facts[path]
+        known = False
+        for imp in self.imported[path].get((-1, name), ()):
+            known = True
+            value = self.binding(path, imp, seen)
+            if value:
+                return value
+        hit = f.binds.get((-1, name))
+        if hit:
+            return self.first(path, -1, hit) or UNKNOWN
+        for imp in self.stars[path]:
+            target = self.binding(path, imp, seen)
+            if target and target[0] == "M" and target[1] in self.facts:
+                value = self.module_name(target[1], name, seen)
+                if value:
+                    return value
+        value = self.rules[f.lang].beyond(path, name, seen)
+        return value or (UNKNOWN if known else None)
+
+    def binding(self, path, imp, seen=None):
+        return self.rules[self.facts[path].lang].importing(path, imp, seen)
+
+    def first(self, path, scope, binds):
+        """The first binding that leads somewhere."""
+        fallback = None
+        for kind, expr in binds:
+            if kind == "s" or kind == "S":
+                owner = self.facts[path].defs[scope].parent
+                return ("s" if kind == "s" else "D", path, owner)
+            if kind == "?":
+                fallback = UNKNOWN
+                continue
+            value = self.bound(path, scope, kind, expr)
+            if value and value != UNKNOWN:
+                return value
+            fallback = UNKNOWN
+        return fallback
+
+    def bound(self, path, scope, kind, expr):
+        if kind == "t":
+            return self.instance(path, scope, expr)
+        value = self.value(path, scope, expr)
+        return self.element(value) if kind == "e" else value
+
+    # -- expressions ----------------------------------------------------------
+    def value(self, path, scope, expr):
+        if expr is None:
+            return None
+        tag = expr[0]
+        if tag == "n":
+            key = (path, scope, expr[1])
+            if key in self._memo:
+                return self._memo[key]
+            if key in self._busy:                    # x = x.next, and the like
+                return None
+            self._busy.add(key)
+            try:
+                value = self._memo[key] = self.name(path, scope, expr[1])
+            finally:
+                self._busy.discard(key)
+            return value
+        if tag == "a":
+            owner = self.value(path, scope, expr[1])
+            return self.member(owner, expr[2]) if owner else None
+        if tag == "c":
+            if expr[1] == ("n", "super"):
+                cls = self.enclosing_class(path, scope)
+                return ("U", path, cls) if cls is not None else None
+            return self.result(self.value(path, scope, expr[1]))
+        if tag == "i":
+            return self.element(self.value(path, scope, expr[1]))
+        if tag == "o":
+            for option in expr[1]:
+                value = self.value(path, scope, option)
+                if value and value != UNKNOWN:
+                    return value
+            return None
+        if tag == "t":
+            return self.instance(path, scope, expr[1])
+        if tag == "l":
+            return ("C", "v", expr[1], path, scope)
+        if tag == "g":
+            return self.value(path, scope, expr[1])
+        return None
+
+    def instance(self, path, scope, expr):
+        """The value of something declared with this type."""
+        if expr is None:
+            return None
+        tag = expr[0]
+        if tag == "o":
+            for option in expr[1]:
+                value = self.instance(path, scope, option)
+                if value and value != UNKNOWN:
+                    return value
+            return None
+        if tag == "g":
+            last, args = expr[1][-1], expr[2]
+            if last in ("type", "Type"):
+                return self.value(path, scope, args[0]) if args else None
+            if last in LISTS or last in MAPS:
+                own = self.value(path, scope, expr[1])
+                if not (own and own[0] == "D"):
+                    at = 1 if last in MAPS else 0
+                    return ("C", "t", args[at], path, scope) if len(args) > at and args[at] else None
+            if last in WRAPPERS:
+                own = self.value(path, scope, expr[1])
+                if not (own and own[0] == "D"):
+                    return self.instance(path, scope, args[-1] if last == "Coroutine" else args[0]) if args and args[0] else None
+            return self.instance(path, scope, expr[1])
+        value = self.type_name(path, scope, expr)
+        if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind == "class":
+            return ("I", value[1], value[2])
+        return value if value and value[0] in "IC" else None
+
+    def type_name(self, path, scope, expr):
+        """A name in type position. A class body or parameter of the same name does not hide a type."""
+        value = self.value(path, scope, expr)
+        if (value is None or value == UNKNOWN or value[0] in "IsC") and expr[0] == "n":
+            value = self.module_name(path, expr[1])
+        return value
+
+    def element(self, value):
+        if value and value[0] == "C" and value not in self._busy:      # x = [x[0]] leads back to itself
+            _, kind, expr, path, scope = value
+            self._busy.add(value)
+            try:
+                return self.bound(path, scope, kind, expr)
+            finally:
+                self._busy.discard(value)
+        return None
+
+    def member(self, value, name):
+        tag = value[0]
+        if tag == "M":
+            return self.module_name(value[1], name) if value[1] in self.facts else None
+        if tag == "P":
+            return self.rules_of_package(value).package_member(value, name)
+        if tag == "X":
+            return ("X", f"{value[1]}.{name}")
+        if tag == "C":
+            return ("K", value, name)
+        if tag in "DIsU":
+            _, path, i = value
+            d = self.facts[path].defs[i]
+            if d.kind != "class":
+                return None
+            found = self.class_member(path, i, name, skip=tag == "U")
+            if found and found[0] == "D" and tag != "D":
+                target = self.facts[found[1]].defs[found[2]]
+                if target.kind == "method" and any(m.endswith("property") or m == "get" for m in target.marks):
+                    return self.instance(found[1], target.parent, target.returns) if target.returns else UNKNOWN
+            return found
+        return None
+
+    def rules_of_package(self, value):
+        return self.rules[value[2]]
+
+    def class_member(self, path, i, name, skip=False):
+        order = self.mro(path, i)
+        for p, k in order[1:] if skip else order:
+            j = self.members.get((p, k), {}).get(name)
+            if j is not None:
+                return ("D", p, j)
+        for p, k in order[1:] if skip else order:
+            attrs = self.facts[p].attrs.get((k, name))
+            if attrs:
+                key = (p, k, name, "attr")
+                if key in self._memo:
+                    return self._memo[key] or UNKNOWN
+                if key in self._busy:
+                    return UNKNOWN
+                self._busy.add(key)
+                try:
+                    value = None
+                    for kind, expr, scope in attrs:
+                        value = self.bound(p, scope, kind, expr)
+                        if value and value != UNKNOWN:
+                            break
+                    self._memo[key] = value
+                finally:
+                    self._busy.discard(key)
+                return value or UNKNOWN
+        return None
+
+    def mro(self, path, i):
+        key = (path, i)
+        known = self._mro.get(key)
+        if known is None:
+            self._mro[key] = [key]                   # stops a class that extends itself
+            known = [key]
+            for base in self.bases(path, i):
+                for entry in self.mro(*base):
+                    if entry not in known:
+                        known.append(entry)
+            self._mro[key] = known
+        return known
+
+    def bases(self, path, i):
+        d = self.facts[path].defs[i]
+        out = []
+        for expr in d.bases:
+            value = self.type_name(path, d.parent, expr[1] if expr[0] == "g" else expr)
+            if value and value[0] == "D" and self.facts[value[1]].defs[value[2]].kind == "class" and (value[1], value[2]) != (path, i):
+                out.append((value[1], value[2]))
+        return out
+
+    def enclosing_class(self, path, scope):
+        defs = self.facts[path].defs
+        while scope >= 0:
+            if defs[scope].kind == "class":
+                return scope
+            scope = defs[scope].parent
+        return None
+
+    def result(self, value):
+        """What calling this value gives."""
+        if not value:
+            return None
+        tag = value[0]
+        if tag == "D":
+            _, path, i = value
+            d = self.facts[path].defs[i]
+            if d.kind == "class":
+                return ("I", path, i)
+            if d.returns:
+                if d.returns == ("n", "Self") and d.parent >= 0:
+                    return ("I", path, d.parent)
+                return self.instance(path, d.parent, d.returns)
+            return None
+        if tag == "K":
+            _, box, name = value
+            if name in TAKE_ONE:
+                return self.element(box)
+            return box if name in SAME else None
+        if tag == "I" and value:
+            return None
+        return None
+
+    # -- edges ----------------------------------------------------------------
+    def callee(self, path, scope, expr):
+        """(path, definition, confidence) for a call, "external", or None when it cannot be told."""
+        if expr[0] == "a":
+            owner = self.value(path, scope, expr[1])
+            if not owner:
+                return None
+            value = self.member(owner, expr[2])
+            sure = owner[0] in "MPDsU"
+        else:
+            value = self.value(path, scope, expr)
+            owner, sure = None, expr[0] == "n"
+        if not value:
+            return "external" if owner and owner[0] == "K" else None
+        tag = value[0]
+        if tag == "X" or tag == "K":
+            return "external"
+        if tag == "D":
+            return value[1], value[2], "exact" if sure else "inferred"
+        if tag in "Is" and not (owner and owner[0] == "C"):      # calling an object
+            for hook in self.rules[self.facts[path].lang].call_hooks:
+                found = self.class_member(value[1], value[2], hook)
+                if found and found[0] == "D":
+                    return found[1], found[2], "inferred"
+            return None
+        return None

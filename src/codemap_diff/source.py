@@ -1,0 +1,254 @@
+"""Gets the two versions to compare: from a pull request URL, or from a local repository."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import lang
+
+PR_URL = re.compile(r"^https?://(?P<host>[^/]+)/(?P<owner>[^/]+)/(?P<repo>[^/]+?)/pull/(?P<number>\d+)")
+
+
+class SourceError(Exception):
+    """Something the person running the tool can fix. The message is shown as it is."""
+
+
+@dataclass
+class Version:
+    commit: str
+    oids: dict[str, str]                      # path -> blob id, for every regular file
+    sources: dict[str, bytes] = field(default_factory=dict)   # only files that can be read
+
+
+@dataclass
+class Change:
+    base: Version
+    head: Version
+    renames: dict[str, str]                   # old path -> new path
+    status: dict[str, str]                    # path -> A, M, D or R
+    title: str = ""
+    url: str = ""
+    repo: str = ""
+    web: str = ""                             # https address of the repository, for links to lines
+    number: int | None = None
+    author: str = ""
+    base_name: str = ""
+    head_name: str = ""
+    notes: list[str] = field(default_factory=list)
+
+
+def cache_dir() -> Path:
+    root = os.environ.get("CODEMAP_CACHE") or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "codemap-diff")
+    return Path(root)
+
+
+class Git:
+    def __init__(self, folder: str | Path):
+        self.folder = str(folder)
+
+    def run(self, *args: str, stdin: bytes | None = None, check: bool = True) -> bytes:
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+        done = subprocess.run(["git", "-C", self.folder, *args], input=stdin, capture_output=True, env=env)
+        if check and done.returncode:
+            message = done.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise SourceError(f"git {args[0]} 실패: {message[-1] if message else done.returncode}")
+        return done.stdout if done.returncode == 0 else b""
+
+    def line(self, *args: str, check: bool = True) -> str:
+        return self.run(*args, check=check).decode("utf-8", "replace").strip()
+
+    def commit(self, name: str) -> str:
+        found = self.line("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}", check=False)
+        if not found:
+            raise SourceError(f"커밋을 찾을 수 없습니다: {name}")
+        return found
+
+
+# -- pull requests ---------------------------------------------------------------------------------
+def from_pull_request(url: str, base: str | None = None, remote: str | None = None, say=lambda text: None) -> Change:
+    m = PR_URL.match(url)
+    if not m:
+        raise SourceError("PR 주소 형식이 아닙니다. 예: https://github.com/OWNER/REPO/pull/123")
+    host, owner, repo, number = m["host"], m["owner"], m["repo"], int(m["number"])
+    web = f"https://{host}/{owner}/{repo}"
+    git = _mirror(host, owner, repo, remote or f"{web}.git", say)
+    info = _pull_info(host, owner, repo, number)
+    notes = []
+
+    say("PR 커밋을 받는 중")
+    wanted = [f"+refs/pull/{number}/head:refs/codemap/{number}/head"]
+    target = base or (info or {}).get("base")
+    try:
+        git.run("fetch", "--quiet", "--no-tags", "origin", *wanted)
+    except SourceError as e:
+        raise SourceError(f"{owner}/{repo} PR #{number}의 커밋을 받지 못했습니다. PR 번호와 접근 권한을 확인해 주세요. ({e})") from None
+    head = git.commit(f"refs/codemap/{number}/head")
+    if target:
+        git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{target}:refs/codemap/base/{target}", check=False)
+        try:
+            tip = git.commit(f"refs/codemap/base/{target}")
+        except SourceError:
+            tip = git.commit(target)
+    else:
+        git.run("fetch", "--quiet", "--no-tags", "origin", "+HEAD:refs/codemap/default")
+        tip = git.commit("refs/codemap/default")
+        target = _default_branch(git)
+        notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 --base로 지정해 주세요.")
+    if info and info.get("base_sha") and git.run("cat-file", "-e", info["base_sha"], check=False) == b"" and git.line("cat-file", "-t", info["base_sha"], check=False) == "commit":
+        tip = info["base_sha"]
+    fork = _fork_point(git, tip, head)
+    title = (info or {}).get("title") or _title(git, tip, number, head)
+    change = _between(git, fork, head, say)
+    change.title, change.url, change.number = title, f"{web}/pull/{number}", number
+    change.repo, change.web, change.author = f"{owner}/{repo}", web, (info or {}).get("author", "")
+    change.base_name, change.head_name = target, (info or {}).get("head") or f"PR #{number}"
+    change.notes = notes
+    return change
+
+
+def _mirror(host, owner, repo, remote, say) -> Git:
+    """A bare copy that holds the history but only downloads the files it is asked for."""
+    folder = cache_dir() / "repos" / host / owner / f"{repo}.git"
+    git = Git(folder)
+    if not (folder / "HEAD").exists():
+        say(f"{owner}/{repo}를 처음 받는 중")
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run(
+            ["git", "clone", "--quiet", "--bare", "--filter=tree:0", remote, str(folder)],
+            capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+        )
+        if done.returncode:
+            message = done.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise SourceError(f"{remote}를 받지 못했습니다. 주소와 git 접근 권한을 확인해 주세요. ({message[-1] if message else 'git clone 실패'})")
+    return git
+
+
+def _pull_info(host, owner, repo, number) -> dict | None:
+    api = "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    request = urllib.request.Request(f"{api}/repos/{owner}/{repo}/pulls/{number}", headers={"Accept": "application/vnd.github+json", "User-Agent": "codemap-diff"})
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=15) as answer:
+            data = json.load(answer)
+        return {
+            "title": data["title"], "author": (data.get("user") or {}).get("login", ""), "base": data["base"]["ref"], "base_sha": data["base"]["sha"],
+            "head": data["head"]["label"] if data["head"].get("label") else data["head"]["ref"],
+        }
+    except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError):
+        return None
+
+
+def _default_branch(git: Git) -> str:
+    for line in git.line("ls-remote", "--symref", "origin", "HEAD", check=False).splitlines():
+        if line.startswith("ref: refs/heads/"):
+            return line.split()[1].removeprefix("refs/heads/")
+    return "HEAD"
+
+
+def _fork_point(git: Git, tip: str, head: str) -> str:
+    fork = git.line("merge-base", tip, head, check=False)
+    if not fork:
+        raise SourceError("PR과 대상 브랜치의 공통 조상을 찾지 못했습니다. --base를 지정해 주세요.")
+    if fork != head:
+        return fork
+    # Already merged with a merge commit: compare with the branch as it was just before.
+    for line in git.line("rev-list", "--first-parent", "--merges", "--parents", f"{head}..{tip}").splitlines():
+        _, first, *others = line.split()
+        if any(o == head or git.line("merge-base", o, head, check=False) == head for o in others):
+            before = git.line("merge-base", first, head, check=False)
+            if before and before != head:
+                return before
+    raise SourceError("이미 대상 브랜치에 들어간 커밋이라 비교할 시작점을 찾지 못했습니다. --base에 PR 이전 커밋을 지정해 주세요.")
+
+
+def _title(git: Git, tip: str, number: int, head: str) -> str:
+    merged = git.line("log", "-1", "--format=%s", "--fixed-strings", f"--grep=(#{number})", tip, check=False)
+    if merged.endswith(f"(#{number})"):
+        return merged[: -len(f"(#{number})")].strip()
+    return git.line("log", "-1", "--format=%s", head)
+
+
+# -- local repositories ----------------------------------------------------------------------------
+def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambda text: None) -> Change:
+    git = Git(folder)
+    if not git.line("rev-parse", "--git-dir", check=False):
+        raise SourceError(f"git 저장소가 아닙니다: {folder}")
+    tip, new = git.commit(base), git.commit(head)
+    fork = git.line("merge-base", tip, new, check=False) or tip
+    change = _between(git, fork, new, say)
+    change.title = git.line("log", "-1", "--format=%s", new)
+    change.base_name, change.head_name = base, head
+    change.repo = Path(git.line("rev-parse", "--show-toplevel", check=False) or str(folder)).resolve().name
+    origin = git.line("config", "--get", "remote.origin.url", check=False)
+    m = re.match(r"^(?:https?://(?:[^@/]+@)?|ssh://git@|git@)([^/:]+)[/:]([^/]+)/(.+?)(?:\.git)?/?$", origin)
+    if m:
+        change.repo, change.web = f"{m[2]}/{m[3]}", f"https://{m[1]}/{m[2]}/{m[3]}"
+    return change
+
+
+def _between(git: Git, base: str, head: str, say) -> Change:
+    say("파일 내용을 받는 중")
+    old, new = _tree(git, base), _tree(git, head)
+    wanted = {oid for tree in (old, new) for path, oid in tree.items() if lang.language_of(path) or lang.is_config(path)}
+    data = _blobs(git, wanted)
+    versions = [Version(c, t, {p: data[o] for p, o in t.items() if o in data and (lang.language_of(p) or lang.is_config(p))}) for c, t in ((base, old), (head, new))]
+    renames, status = {}, {}
+    fields = git.run("diff", "--no-ext-diff", "-M", "--name-status", "-z", base, head).decode("utf-8", "surrogateescape").split("\0")
+    i = 0
+    while i < len(fields) - 1:
+        code = fields[i][:1]
+        if code == "R":
+            renames[fields[i + 1]] = fields[i + 2]
+            status[fields[i + 2]] = "R"
+            i += 3
+        else:
+            status[fields[i + 1]] = "M" if code == "T" else code
+            i += 2
+    return Change(versions[0], versions[1], renames, status)
+
+
+def _tree(git: Git, commit: str) -> dict[str, str]:
+    out = {}
+    for record in git.run("ls-tree", "-r", "-z", commit).split(b"\0"):
+        if record:
+            meta, path = record.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            if kind == b"blob" and mode != b"120000":              # neither links nor submodules
+                out[path.decode("utf-8", "surrogateescape")] = oid.decode()
+    return out
+
+
+def _blobs(git: Git, oids: set[str]) -> dict[str, bytes]:
+    if not oids:
+        return {}
+    ordered = sorted(oids)
+    if git.line("config", "--get", "remote.origin.promisor", check=False) == "true":
+        # Ask for everything that is missing at once; one by one would take minutes.
+        listing = git.run("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").decode().split()
+        have = set(listing)
+        missing = [o for o in ordered if o not in have]
+        for at in range(0, len(missing), 20000):
+            git.run(
+                "-c", "fetch.negotiationAlgorithm=noop", "fetch", "origin", "--no-tags", "--no-write-fetch-head", "--recurse-submodules=no",
+                "--filter=blob:none", "--stdin", stdin="\n".join(missing[at: at + 20000]).encode() + b"\n", check=False,
+            )
+    raw = git.run("cat-file", "--batch", stdin="\n".join(ordered).encode() + b"\n")
+    out, at = {}, 0
+    while at < len(raw):
+        end = raw.index(b"\n", at)
+        head = raw[at:end].split()
+        if len(head) < 3:                                          # "<oid> missing"
+            at = end + 1
+            continue
+        size = int(head[2])
+        out[head[0].decode()] = raw[end + 1: end + 1 + size]
+        at = end + 2 + size
+    return out
