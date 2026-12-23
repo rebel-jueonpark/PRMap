@@ -1,16 +1,23 @@
 """Gets the two versions to compare: from a pull request URL, or from a local repository."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import lang
+
+try:
+    import fcntl
+except ImportError:                           # Windows
+    fcntl = None
 
 NAME = r"(?!\.{1,2}/)[\w.-]+"
 PR_URL = re.compile(rf"^https?://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P<repo>{NAME})/pull/(?P<number>\d+)", re.A)
@@ -78,29 +85,28 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
         raise SourceError("PR 주소 형식이 아닙니다. 예: https://github.com/OWNER/REPO/pull/123")
     host, owner, repo, number = m["host"], m["owner"], m["repo"], int(m["number"])
     web = f"https://{host}/{owner}/{repo}"
-    git = _mirror(host, owner, repo, remote or f"{web}.git", say)
     info = _pull_info(host, owner, repo, number)
-    notes = []
-
-    say("PR 커밋을 받는 중")
-    wanted = [f"+refs/pull/{number}/head:refs/codemap/{number}/head"]
-    target = base or (info or {}).get("base")
-    try:
-        git.run("fetch", "--quiet", "--no-tags", "origin", *wanted)
-    except SourceError as e:
-        raise SourceError(f"{owner}/{repo} PR #{number}의 커밋을 받지 못했습니다. PR 번호와 접근 권한을 확인해 주세요. ({e})") from None
-    head = git.commit(f"refs/codemap/{number}/head")
-    if target:
-        git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{target}:refs/codemap/base/{target}", check=False)
+    target, notes = base or (info or {}).get("base"), []
+    folder = cache_dir() / "repos" / host / owner / f"{repo}.git"
+    with _alone(folder):
+        git = _mirror(folder, remote or f"{web}.git", f"{owner}/{repo}", say)
+        say("PR 커밋을 받는 중")
         try:
-            tip = git.commit(f"refs/codemap/base/{target}")
-        except SourceError:
-            tip = git.commit(target)
-    else:
-        git.run("fetch", "--quiet", "--no-tags", "origin", "+HEAD:refs/codemap/default")
-        tip = git.commit("refs/codemap/default")
-        target = _default_branch(git)
-        notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 --base로 지정해 주세요.")
+            git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/pull/{number}/head:refs/codemap/{number}/head")
+        except SourceError as e:
+            raise SourceError(f"{owner}/{repo} PR #{number}의 커밋을 받지 못했습니다. PR 번호와 접근 권한을 확인해 주세요. ({e})") from None
+        head = git.commit(f"refs/codemap/{number}/head")
+        if target:
+            git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{target}:refs/codemap/base/{target}", check=False)
+            try:
+                tip = git.commit(f"refs/codemap/base/{target}")
+            except SourceError:
+                tip = git.commit(target)
+        else:
+            git.run("fetch", "--quiet", "--no-tags", "origin", "+HEAD:refs/codemap/default")
+            tip = git.commit("refs/codemap/default")
+            target = _default_branch(git)
+            notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 --base로 지정해 주세요.")
     if info and info.get("base_sha") and git.run("cat-file", "-e", info["base_sha"], check=False) == b"" and git.line("cat-file", "-t", info["base_sha"], check=False) == "commit":
         tip = info["base_sha"]
     fork = _fork_point(git, tip, head)
@@ -113,21 +119,30 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
     return change
 
 
-def _mirror(host, owner, repo, remote, say) -> Git:
+@contextlib.contextmanager
+def _alone(folder: Path):
+    """Two runs must not fetch into the same copy at once."""
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    with open(f"{folder}.lock", "w") as lock:
+        if fcntl:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _mirror(folder: Path, remote: str, name: str, say) -> Git:
     """A bare copy that holds the history but only downloads the files it is asked for."""
-    folder = cache_dir() / "repos" / host / owner / f"{repo}.git"
-    git = Git(folder)
     if not (folder / "HEAD").exists():
-        say(f"{owner}/{repo}를 처음 받는 중")
-        folder.parent.mkdir(parents=True, exist_ok=True)
-        done = subprocess.run(
-            ["git", "clone", "--quiet", "--bare", "--filter=tree:0", remote, str(folder)],
-            capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
-        )
-        if done.returncode:
-            message = done.stderr.decode("utf-8", "replace").strip().splitlines()
-            raise SourceError(f"{remote}를 받지 못했습니다. 주소와 git 접근 권한을 확인해 주세요. ({message[-1] if message else 'git clone 실패'})")
-    return git
+        say(f"{name} 저장소를 처음 받는 중")
+        with tempfile.TemporaryDirectory(prefix=f"{folder.name}-", dir=folder.parent, ignore_cleanup_errors=True) as half:      # a clone cut short leaves nothing behind
+            done = subprocess.run(
+                ["git", "clone", "--quiet", "--bare", "--filter=tree:0", "--", remote, f"{half}/git"],
+                capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
+            )
+            if done.returncode:
+                message = done.stderr.decode("utf-8", "replace").strip().splitlines()
+                raise SourceError(f"{remote}를 받지 못했습니다. 주소와 git 접근 권한을 확인해 주세요. ({message[-1] if message else 'git clone 실패'})")
+            os.replace(f"{half}/git", folder)
+    return Git(folder)
 
 
 def _token(host: str) -> str | None:

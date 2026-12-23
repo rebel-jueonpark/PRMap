@@ -138,3 +138,10 @@ def test_a_second_run_reads_unchanged_files_from_the_cache(pull, monkeypatch):
     monkeypatch.setattr(extract, "parse_one", lambda job: read.append(job[0]) or real(job))
     assert cli.compare(str(pull.folder), "main", "topic") == first
     assert "a.py" not in read and {"b.py", "c.py"} <= set(read)
+
+
+def test_runs_at_the_same_time_do_not_disturb_each_other(pull):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(6) as pool:
+        found = list(pool.map(lambda _: from_pull_request(URL, remote=pull.address).head.commit, range(6)))
+    assert found == [pull.pr] * 6
