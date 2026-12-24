@@ -1,6 +1,6 @@
-# codemap-diff
+# PRMap
 
-PR 하나가 저장소의 구조를 어떻게 바꾸는지 보여 주는 도구입니다. 변경 전과 변경 후의 코드에서 구조를 직접 읽어 비교하고, 달라진 것만 지도로 그립니다.
+PR 하나가 저장소의 구조를 어떻게 바꾸는지 보여 주는 도구입니다. 명령 이름은 `codemap-diff`입니다. 변경 전과 변경 후의 코드에서 구조를 직접 읽어 비교하고, 달라진 것만 지도로 그립니다.
 
 [CodeMap](https://github.com/gaojie058/code-map)처럼 큰 그림에서 작은 그림으로 내려가며 봅니다. 다만 CodeMap은 LLM이 그림을 매번 새로 그리기 때문에 두 그림을 비교할 수 없어서, 이 도구는 코드를 파서로 읽습니다. 같은 PR이면 언제 돌려도 결과가 같고, LLM이나 토큰은 쓰지 않습니다. CodeMap의 코드는 들어 있지 않습니다.
 
@@ -25,7 +25,7 @@ PR 하나가 저장소의 구조를 어떻게 바꾸는지 보여 주는 도구�
 Python 3.10 이상과 git이 필요합니다.
 
 ```bash
-pip install codemap-pr-diff-0.2.2.zip      # 받은 압축 파일이나, 이 폴더의 경로
+pip install git+https://github.com/rebel-jueonpark/PRMap
 
 # GitHub PR
 codemap-diff https://github.com/vllm-project/vllm/pull/72818
@@ -116,7 +116,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install "git+https://github.com/ORG/codemap-pr-diff"   # 이 도구를 둔 저장소
+      - run: pip install git+https://github.com/rebel-jueonpark/PRMap
       - run: codemap-diff . --base "origin/$GITHUB_BASE_REF" -f html,md -o codemap
       - run: cat codemap/*.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
@@ -152,6 +152,8 @@ summary, html = markdown(diff), page(diff)
 ## 개발
 
 ```bash
+git clone https://github.com/rebel-jueonpark/PRMap
+cd PRMap
 pip install -e ".[test]"
 pytest
 ```

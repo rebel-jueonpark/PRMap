@@ -22,6 +22,9 @@ dependencies = [
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
+[project.urls]
+Repository = "https://github.com/rebel-jueonpark/PRMap"
+
 [project.scripts]
 codemap-diff = "codemap_diff.cli:main"
 
