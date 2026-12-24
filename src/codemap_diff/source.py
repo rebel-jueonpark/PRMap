@@ -24,7 +24,11 @@ PR_URL = re.compile(rf"^https?://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P
 
 
 class SourceError(Exception):
-    """Something the person running the tool can fix. The message is shown as it is."""
+    """Something the person running the tool can fix. The message is shown as it is, on a command line as well as on a web page."""
+
+
+class BaseUnknown(SourceError):
+    """What to compare with could not be told. Naming it helps."""
 
 
 @dataclass
@@ -97,19 +101,13 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
             raise SourceError(f"{owner}/{repo} PR #{number}의 커밋을 받지 못했습니다. PR 번호와 접근 권한을 확인해 주세요. ({e})") from None
         head = git.commit(f"refs/codemap/{number}/head")
         if target:
-            git.run("fetch", "--quiet", "--no-tags", "origin", f"+refs/heads/{target}:refs/codemap/base/{target}", check=False)
-            try:
-                tip = git.commit(f"refs/codemap/base/{target}")
-            except SourceError:
-                tip = git.commit(target)
+            tip, fork = _start(git, number, target, "" if base else info["base_sha"], head)
         else:
             git.run("fetch", "--quiet", "--no-tags", "origin", "+HEAD:refs/codemap/default")
             tip = git.commit("refs/codemap/default")
+            fork = _fork_point(git, tip, head)
             target = _default_branch(git)
-            notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 --base로 지정해 주세요.")
-    if info and info.get("base_sha") and git.run("cat-file", "-e", info["base_sha"], check=False) == b"" and git.line("cat-file", "-t", info["base_sha"], check=False) == "commit":
-        tip = info["base_sha"]
-    fork = _fork_point(git, tip, head)
+            notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 비교가 맞지 않습니다.")
     title = (info or {}).get("title") or _title(git, tip, number, head)
     change = _between(git, fork, head, say)
     change.title, change.url, change.number = title, f"{web}/pull/{number}", number
@@ -196,20 +194,43 @@ def _default_branch(git: Git) -> str:
     return "HEAD"
 
 
+def _start(git: Git, number: int, target: str, known: str, head: str) -> tuple[str, str]:
+    """The last commit of the target branch, and the one that the pull request began from.
+
+    GitHub names a commit of that branch too (known). It can be as old as the pull request although newer work of the branch was merged into
+    it since, and would make that work look like a part of it. So it only counts where the branch is gone or does not tell.
+    """
+    ref, trouble = f"refs/codemap/{number}/base", None             # one for each pull request, because git cannot keep release beside release/1.0
+    for name in (f"refs/heads/{target}", known):
+        if name:
+            try:
+                git.run("fetch", "--quiet", "--no-tags", "origin", f"+{name}:{ref}")
+                tip = git.commit(ref)
+                return tip, _fork_point(git, tip, head)
+            except SourceError as e:
+                trouble = trouble or e
+    if isinstance(trouble, BaseUnknown):
+        raise trouble
+    try:
+        tip = git.commit(target)                                   # not a branch but a commit
+    except SourceError:
+        raise SourceError(f"대상 브랜치를 받지 못했습니다: {target} ({trouble})") from None
+    return tip, _fork_point(git, tip, head)
+
+
 def _fork_point(git: Git, tip: str, head: str) -> str:
     fork = git.line("merge-base", tip, head, check=False)
     if not fork:
-        raise SourceError("PR과 대상 브랜치의 공통 조상을 찾지 못했습니다. --base를 지정해 주세요.")
+        raise BaseUnknown("PR과 대상 브랜치의 공통 조상을 찾지 못했습니다.")
     if fork != head:
         return fork
-    # Already merged with a merge commit: compare with the branch as it was just before.
-    for line in git.line("rev-list", "--first-parent", "--merges", "--parents", f"{head}..{tip}").splitlines():
-        _, first, *others = line.split()
-        if any(o == head or git.line("merge-base", o, head, check=False) == head for o in others):
-            before = git.line("merge-base", first, head, check=False)
-            if before and before != head:
-                return before
-    raise SourceError("이미 대상 브랜치에 들어간 커밋이라 비교할 시작점을 찾지 못했습니다. --base에 PR 이전 커밋을 지정해 주세요.")
+    # Already merged. The first commit of the branch that has it is the merge: compare with the branch as it was just before.
+    has_it = set(git.line("rev-list", "--ancestry-path", f"{head}..{tip}").split())
+    merge = [c for c in git.line("rev-list", "--first-parent", f"{head}..{tip}").split() if c in has_it][-1:]
+    before = git.line("merge-base", f"{merge[0]}^1", head, check=False) if merge else ""
+    if before and before != head:
+        return before
+    raise BaseUnknown("이미 대상 브랜치에 들어간 커밋이라 비교할 시작점인 PR 이전 커밋을 찾지 못했습니다.")
 
 
 def _title(git: Git, tip: str, number: int, head: str) -> str:
@@ -231,7 +252,7 @@ def default_base(folder: str | Path) -> str:
     for name in (git.line("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False), "origin/main", "origin/master", "main", "master"):
         if name and git.line("rev-parse", "--verify", "--quiet", f"{name}^{{commit}}", check=False):
             return name
-    raise SourceError("비교할 브랜치를 찾지 못했습니다. --base로 지정해 주세요.")
+    raise BaseUnknown("비교할 브랜치를 찾지 못했습니다.")
 
 
 def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambda text: None) -> Change:
