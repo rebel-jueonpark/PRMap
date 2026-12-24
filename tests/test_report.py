@@ -28,6 +28,13 @@ def test_the_page_is_one_file_and_names_stay_text():
     assert "innerHTML" not in text and re.search(r"<title>[^<]*</title>", text)
 
 
+def test_inside_another_page_the_heading_is_left_out():
+    d = nasty()
+    whole, inside = page(d), page(d, embedded=True)
+    assert '<body class="whole">' in whole and '<body class="embedded">' in inside
+    assert whole.replace('<body class="whole">', '<body class="embedded">') == inside and ".embedded header { display: none }" in inside
+
+
 def test_the_short_text_cannot_mention_or_embed():
     text = markdown(nasty())
     title = text.splitlines()[0]
