@@ -8,7 +8,7 @@ from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path, PurePosixPath
 
 from . import lang
-from .facts import Facts, is_test
+from .facts import Facts, decoded, is_test, readable
 from .link import Linker
 
 SCHEMA = "codemap.structure/1"
@@ -33,7 +33,8 @@ def no_gc(work):
 def parse_one(job: tuple[str, bytes, bool]) -> Facts | tuple[str, str]:
     path, src, keep = job
     try:
-        return lang.parse(path, src, keep)
+        text = decoded(src)
+        return lang.parse(path, src if text is None else text.encode(), keep)
     except RecursionError:
         return path, "nested too deeply"
     except Exception as e:                      # one odd file must not stop the whole run
@@ -86,7 +87,7 @@ def read_tree(root: Path) -> tuple[dict[str, bytes], list[str]]:
             full = os.path.join(folder, name)
             if os.path.islink(full) or not os.path.isfile(full):
                 continue
-            path = PurePosixPath(os.path.relpath(full, root).replace(os.sep, "/")).as_posix()
+            path = readable(os.fsencode(PurePosixPath(os.path.relpath(full, root).replace(os.sep, "/")).as_posix()))
             if lang.language_of(path) or lang.is_config(path):
                 with open(full, "rb") as fh:
                     sources[path] = fh.read()
