@@ -239,6 +239,14 @@ def test_the_command_line(pull, tmp_path, capsys):
     assert cli.main([str(tmp_path / "nothing"), "-o", str(out)]) == 1 and "git 저장소가 아닙니다" in capsys.readouterr().err
 
 
+def test_reading_the_code_needs_neither_git_nor_a_network(pull, monkeypatch):
+    import pickle
+    whole = cli.compare(URL, remote=pull.address)
+    change = pickle.loads(pickle.dumps(cli.fetch(URL, remote=pull.address)))
+    monkeypatch.setattr(source.subprocess, "run", offline)
+    assert cli.compare(change) == whole and whole["number"] == 7
+
+
 def test_a_second_run_reads_unchanged_files_from_the_cache(pull, monkeypatch):
     first = cli.compare(str(pull.folder), "main", "topic")
     from codemap_diff import extract

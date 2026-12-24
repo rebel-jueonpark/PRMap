@@ -147,6 +147,20 @@ diff = compare("https://github.com/OWNER/REPO/pull/123")    # PR 하나의 비�
 summary, html = markdown(diff), page(diff)
 ```
 
+서버처럼 남의 코드를 계속 읽는 곳에서는 두 단계로 나누는 편이 안전합니다. git과 네트워크, 토큰은 `fetch`에서만 쓰므로, 코드를 읽는 `compare`는 토큰이 없는 다른 프로세스에서 돌릴 수 있습니다. `fetch`가 돌려준 값은 `pickle`로 넘깁니다.
+
+```python
+from codemap_diff.cli import compare, fetch
+from codemap_diff.source import SourceError
+
+try:
+    change = fetch("https://github.com/OWNER/REPO/pull/123")
+except SourceError as e:
+    print(e)                                                 # 사람에게 그대로 보여 줘도 되는 문구
+else:
+    diff = compare(change)
+```
+
 구조 문서는 `nodes`(file, class, function, method)와 `edges`(import, inherit, call), `externals`, `missing`, `skipped`로 되어 있습니다. 노드의 `form`은 구조체, 인터페이스, 트레잇처럼 클래스가 실제로 무엇인지 알려 주고, `lang`은 `python, typescript, javascript, go, rust, java, c, cpp` 가운데 하나입니다. C와 C++에서 `form`이 `declaration`인 노드는 선언이고, 그 코드가 저장소에 있으면 코드 쪽 노드의 id가 `definition`에 들어 있습니다. 호출은 선언이 아니라 코드 쪽으로 이어집니다. 순서는 늘 같습니다.
 
 ## 개발
