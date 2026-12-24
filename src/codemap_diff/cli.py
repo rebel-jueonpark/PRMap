@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .source import PR_URL, SourceError
+from .source import PR_URL, BaseUnknown, SourceError
 
 FORMATS = ("html", "json", "md")
 
@@ -42,8 +42,10 @@ def main(argv: list[str] | None = None) -> int:
             print(path)
         for line in diff["headline"]:
             say(f"- {line}")
+        for note in diff["notes"]:
+            say(f"{note} --base로 지정할 수 있습니다.")
     except SourceError as e:
-        print(f"오류: {e}", file=sys.stderr)
+        print(f"오류: {e}{' --base로 지정해 주세요.' if isinstance(e, BaseUnknown) else ''}", file=sys.stderr)
         return 1
     return 0
 

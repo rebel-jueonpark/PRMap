@@ -33,7 +33,7 @@ def offline(*args, **kwargs):
 def answer(**more):
     def reply(request, timeout=None):
         reply.request = request
-        data = {"title": "Add c to the shop", "user": {"login": "kim"}, "base": {"ref": "main", "sha": more.get("sha", "")}, "head": {"ref": "topic", "label": "kim:topic"}}
+        data = {"title": "Add c to the shop", "user": {"login": "kim"}, "base": {"ref": more.get("ref", "main"), "sha": more.get("sha", "")}, "head": {"ref": "topic", "label": "kim:topic"}}
         return io.BytesIO(json.dumps(data).encode())
     return reply
 
@@ -76,6 +76,61 @@ def test_after_a_merge_commit_the_change_is_still_seen(pull):
     c = from_pull_request(URL, remote=pull.address)
     assert (c.base.commit, c.head.commit) == (pull.start, pull.pr) and set(c.status) == {"b.py", "c.py", "old.py"}
     assert c.title == "Add c to the shop"
+
+
+def test_work_of_others_that_was_merged_in_does_not_count(pull, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", answer(sha=pull.start))                                  # GitHub names the commit from when it was opened
+    pull.git("checkout", "-q", "topic")
+    pull.git("merge", "-q", "--no-edit", "main")
+    pull.git("update-ref", "refs/pull/7/head", "topic")
+    pull.git("checkout", "-q", "main")
+    for merged in (False, True):
+        if merged:
+            pull.git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from kim/topic", "topic")
+            pull.commit("Later", {"a.py": A * 3})
+        c = from_pull_request(URL, remote=pull.address)
+        assert c.base.commit == pull.moved_on and set(c.status) == {"b.py", "c.py", "old.py"}
+
+
+def test_what_github_names_counts_where_the_branch_does_not_tell(pull, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", answer(ref="release", sha=pull.moved_on))
+    c = from_pull_request(URL, remote=pull.address)                                                          # that branch is gone
+    assert (c.base.commit, c.base_name) == (pull.start, "release")
+    pull.git("branch", "release", "topic")                                                                   # merged without a commit that says so
+    assert from_pull_request(URL, remote=pull.address).base.commit == pull.start
+
+
+def test_the_base_that_was_asked_for_counts_most(pull, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", answer(sha=pull.start))
+    pull.git("branch", "earlier", "topic")
+    pull.git("checkout", "-q", "topic")
+    pull.commit("More", {"d.py": A})
+    pull.git("update-ref", "refs/pull/7/head", "topic")
+    pull.git("checkout", "-q", "main")
+    for base in ("earlier", pull.pr):                                                                        # a branch, and a commit
+        c = from_pull_request(URL, base, remote=pull.address)
+        assert (c.base.commit, c.base_name, set(c.status)) == (pull.pr, base, {"d.py"})
+    with pytest.raises(SourceError, match="nowhere"):
+        from_pull_request(URL, "nowhere", remote=pull.address)
+
+
+def test_a_target_can_follow_one_whose_name_it_begins_with(pull):
+    for branch in ("release", "release/1.0"):
+        pull.git("branch", branch, pull.moved_on)
+        assert from_pull_request(URL, branch, remote=pull.address).base.commit == pull.start
+        pull.git("branch", "-D", branch)
+
+
+def test_only_the_command_line_speaks_of_its_options(pull, tmp_path, capsys):
+    assert "--" not in from_pull_request(URL, remote=pull.address).notes[0]
+    assert cli.main([URL, "--remote", pull.address, "-o", str(tmp_path)]) == 0
+    assert "--base로 지정할 수" in capsys.readouterr().err
+    pull.git("branch", "-m", "main", "trunk")
+    with pytest.raises(SourceError) as e:
+        cli.compare(str(pull.folder))
+    assert "--" not in str(e.value)
+    assert cli.main([str(pull.folder), "-o", str(tmp_path)]) == 1
+    assert "--base로 지정해" in capsys.readouterr().err
 
 
 def test_after_a_squash_the_title_comes_from_the_branch(pull):
