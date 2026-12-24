@@ -167,6 +167,8 @@ else:
 
 비교 지도를 다른 웹 화면 안에 넣을 때는 `page(diff, embedded=True)`로 제목 줄을 뺀 페이지를 만들어 `<iframe sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox">`에 넣습니다. 지도에는 남의 코드에서 온 이름이 들어 있으므로 이렇게 떼어 두는 편이 안전합니다. 마지막 값은 지도에서 연 GitHub 화면이 보통 탭처럼 동작하게 합니다.
 
+바깥 화면이 LLM을 쓸 수 있다면 이 지도에 "설명 만들기" 버튼을 둘 수 있습니다. 지도는 네트워크를 쓰지 않으므로 바깥 화면에 메시지(`postMessage`)로 설명이 있는지 묻고, 답이 오면 버튼을 보여 줍니다. 답이 없으면 아무것도 달라지지 않습니다. 주고받는 값은 `src/codemap_diff/report/explain.js` 맨 위에 적혀 있습니다. 파일로 만든 지도는 묻지 않습니다.
+
 ## 개발
 
 ```bash
