@@ -48,19 +48,25 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def compare(target: str, base: str | None = None, head: str = "HEAD", remote: str | None = None, jobs: int | None = None, say=lambda text: None) -> dict:
-    """The comparison for a pull request address or a local repository, as plain data."""
+def compare(target, base: str | None = None, head: str = "HEAD", remote: str | None = None, jobs: int | None = None, say=lambda text: None) -> dict:
+    """The comparison for a pull request address, a local repository, or what fetch() gave for one of them, as plain data."""
     from .pipeline import analyse
     from .result import to_dict
+    from .source import Change
+
+    change = target if isinstance(target, Change) else fetch(target, base, head, remote, say)
+    return to_dict(change, analyse(change, say, jobs))
+
+
+def fetch(target: str, base: str | None = None, head: str = "HEAD", remote: str | None = None, say=lambda text: None):
+    """Both versions of the code. Only this step uses git, the network and tokens, so the code can be read in a process that has none of them."""
     from .source import default_base, from_pull_request, from_repository
 
     if PR_URL.match(target):
-        change = from_pull_request(target, base, remote, say)
-    elif re.match(r"^https?://", target):
+        return from_pull_request(target, base, remote, say)
+    if re.match(r"^https?://", target):
         raise SourceError("PR 주소 형식이 아닙니다. 예: https://github.com/OWNER/REPO/pull/123")
-    else:
-        change = from_repository(target, base or default_base(target), head, say)
-    return to_dict(change, analyse(change, say, jobs))
+    return from_repository(target, base or default_base(target), head, say)
 
 
 def write(diff: dict, folder: Path, formats) -> list[Path]:
