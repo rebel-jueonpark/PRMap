@@ -1,11 +1,15 @@
 """Pull requests and local repositories, with real git and without the network."""
 import io
 import json
+import os
+import time
 import urllib.request
 
 import pytest
 
 from codemap_diff import cli, source
+from codemap_diff.cache import FactsCache
+from codemap_diff.extract import parse_one
 from codemap_diff.source import SourceError, from_pull_request, from_repository
 
 A = "def f():\n    return 1\n"
@@ -72,11 +76,17 @@ def test_after_a_squash_the_title_comes_from_the_branch(pull):
 
 def test_new_commits_on_a_pull_request_are_fetched(pull):
     from_pull_request(URL, remote=pull.address)
+    later = push(pull, {"d.py": A})
+    assert from_pull_request(URL, remote=pull.address).head.commit == later
+
+
+def push(pull, files):
+    """One more commit on the pull request."""
     pull.git("checkout", "-q", "topic")
-    later = pull.commit("More", {"d.py": A})
+    commit = pull.commit("More", files)
     pull.git("update-ref", "refs/pull/7/head", "topic")
     pull.git("checkout", "-q", "main")
-    assert from_pull_request(URL, remote=pull.address).head.commit == later
+    return commit
 
 
 def test_an_unknown_pull_request_says_so(pull):
@@ -154,6 +164,79 @@ def test_a_second_run_reads_unchanged_files_from_the_cache(pull, monkeypatch):
     monkeypatch.setattr(extract, "parse_one", lambda job: read.append(job[0]) or real(job))
     assert cli.compare(str(pull.folder), "main", "topic") == first
     assert "a.py" not in read and {"b.py", "c.py"} <= set(read)
+
+
+def test_a_run_that_was_killed_does_not_stop_the_next(pull):
+    from_pull_request(URL, remote=pull.address)
+    copy = source.cache_dir() / "repos/github.com/acme/shop.git"
+    for left in ("config.lock", "packed-refs.lock", "refs/codemap/7/head.lock"):
+        (copy / left).touch()
+        os.utime(copy / left, (time.time() - 60,) * 2)
+    half, neighbour = copy.with_name("shop.git-x1.half"), copy.with_name("shop.git-x1.git")
+    for folder in (half, neighbour):
+        (folder / "git").mkdir(parents=True)
+    later = push(pull, {"d.py": A})
+    assert from_pull_request(URL, remote=pull.address).head.commit == later
+    assert not half.exists() and neighbour.exists() and not list(copy.rglob("*.lock"))
+
+
+def test_a_server_can_move(pull, tmp_path):
+    from_pull_request(URL, remote=pull.address)
+    pull.folder = pull.folder.rename(tmp_path / "elsewhere")
+    later = push(pull, {"d.py": A})
+    assert from_pull_request(URL, remote=f"file://{pull.folder}").head.commit == later
+
+
+def test_the_copies_used_last_are_kept(pull, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    copies = {}
+    for hours, name in enumerate(("now", "today", "before")):
+        from_pull_request(URL.replace("shop", name), remote=pull.address)
+        copies[name] = source.cache_dir() / f"repos/github.com/acme/{name}.git"
+        os.utime(f"{copies[name]}.lock", (time.time() - hours * 7200,) * 2)
+    one = source._size(copies["now"])
+    source.trim_copies(int(one * 2.5))
+    assert [c.exists() for c in copies.values()] == [True, True, False]
+    source.trim_copies(0)
+    assert [c.exists() for c in copies.values()] == [True, False, False], "a run may still be reading from it"
+    assert from_pull_request(URL.replace("shop", "before"), remote=pull.address).head.commit == pull.pr
+
+
+def test_the_limit_of_the_cache_can_be_set(pull, monkeypatch):
+    seen = []
+    monkeypatch.setattr(source, "trim_copies", seen.append)
+    from_pull_request(URL, remote=pull.address)
+    monkeypatch.setenv("CODEMAP_CACHE_MB", "100")
+    from_pull_request(URL, remote=pull.address)
+    assert seen == [3_750_000_000, 75_000_000]
+    monkeypatch.setenv("CODEMAP_CACHE_MB", "a lot")
+    with pytest.raises(SourceError, match="숫자로"):
+        from_pull_request(URL, remote=pull.address)
+
+
+def test_trouble_with_what_was_read_before_does_not_stop_a_run(pull, tmp_path):
+    first = cli.compare(str(pull.folder), "main", "topic")
+    file = source.cache_dir() / "facts.sqlite"
+    file.write_bytes(b"damaged" * 1000)
+    assert cli.compare(str(pull.folder), "main", "topic") == first and not file.exists()
+    assert cli.compare(str(pull.folder), "main", "topic") == first and file.exists()
+
+    facts = {f"{i}.py": parse_one((f"{i}.py", A.encode() * 200, False)) for i in range(50)}
+    names = {path: path for path in facts}
+    cache = FactsCache(tmp_path, limit=10**9)
+    cache.db.execute("PRAGMA max_page_count = 10")                          # as if the disk were full
+    cache.save(names, facts)
+    assert cache.load(names) == {}
+    cache.close()
+    cache = FactsCache(tmp_path, limit=10**9)
+    cache.save(names, facts)
+    assert cache.load(names) == facts
+    cache.close()
+    size = (tmp_path / "facts.sqlite").stat().st_size
+    cache = FactsCache(tmp_path, limit=1000)
+    assert cache.load(names) == {}
+    cache.close()
+    assert (tmp_path / "facts.sqlite").stat().st_size < size
 
 
 def test_runs_at_the_same_time_do_not_disturb_each_other(pull):
