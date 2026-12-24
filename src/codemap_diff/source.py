@@ -20,7 +20,7 @@ except ImportError:                           # Windows
     fcntl = None
 
 NAME = r"(?!\.{1,2}/)[\w.-]+"
-PR_URL = re.compile(rf"^https?://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P<repo>{NAME})/pull/(?P<number>\d+)", re.A)
+PR_URL = re.compile(rf"^(?P<scheme>https?)://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P<repo>{NAME})/pull/(?P<number>\d+)", re.A)
 
 
 class SourceError(Exception):
@@ -43,7 +43,7 @@ class Change:
     title: str = ""
     url: str = ""
     repo: str = ""
-    web: str = ""                             # https address of the repository, for links to lines
+    web: str = ""                             # address of the repository in a browser, for links to lines
     number: int | None = None
     author: str = ""
     base_name: str = ""
@@ -84,8 +84,9 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
     if not m:
         raise SourceError("PR 주소 형식이 아닙니다. 예: https://github.com/OWNER/REPO/pull/123")
     host, owner, repo, number = m["host"], m["owner"], m["repo"], int(m["number"])
-    web = f"https://{host}/{owner}/{repo}"
-    info = _pull_info(host, owner, repo, number)
+    server = f"{'https' if host == 'github.com' else m['scheme']}://{host}"
+    web = f"{server}/{owner}/{repo}"
+    info = _pull_info(server, owner, repo, number)
     target, notes = base or (info or {}).get("base"), []
     folder = cache_dir() / "repos" / host / owner / f"{repo}.git"
     with _alone(folder):
@@ -145,20 +146,20 @@ def _mirror(folder: Path, remote: str, name: str, say) -> Git:
     return Git(folder)
 
 
-def _token(host: str) -> str | None:
-    """The token that was made for this host. An address from someone else must not lead a token elsewhere."""
+def _token(server: str) -> str | None:
+    """The token that was made for this server. An address from someone else must lead a token neither elsewhere nor over an open line."""
     env = os.environ.get
-    here = (env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/").rsplit("/", 1)[-1]      # in GitHub Actions: the server it runs on
-    if host == "github.com":
-        return env("GH_TOKEN") or (env("GITHUB_TOKEN") if here == host else None)
-    if host == env("GH_HOST"):
+    here = (env("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")      # in GitHub Actions: the server it runs on
+    if server == "https://github.com":
+        return env("GH_TOKEN") or (env("GITHUB_TOKEN") if here == server else None)
+    if server == f"https://{env('GH_HOST')}":
         return env("GH_ENTERPRISE_TOKEN") or env("GITHUB_ENTERPRISE_TOKEN")
-    return env("GITHUB_TOKEN") or env("GH_TOKEN") if host == here else None
+    return env("GITHUB_TOKEN") or env("GH_TOKEN") if server == here else None
 
 
-def _pull_info(host, owner, repo, number) -> dict | None:
-    api = "https://api.github.com" if host == "github.com" else f"https://{host}/api/v3"
-    token = _token(host)
+def _pull_info(server, owner, repo, number) -> dict | None:
+    api = "https://api.github.com" if server == "https://github.com" else f"{server}/api/v3"
+    token = _token(server)
     request = urllib.request.Request(f"{api}/repos/{owner}/{repo}/pulls/{number}", headers={"Accept": "application/vnd.github+json", "User-Agent": "codemap-diff"})
     if token:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
@@ -249,9 +250,9 @@ def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambd
     change.number, change.url, change.author = pull.get("number"), pull.get("url", ""), pull.get("author", "")
     change.repo = Path(git.line("rev-parse", "--show-toplevel", check=False) or str(folder)).resolve().name
     origin = git.line("config", "--get", "remote.origin.url", check=False)
-    m = re.match(r"^(?:https?://(?:[^@/]+@)?|ssh://git@|git@)([^/:]+)[/:]([^/]+)/(.+?)(?:\.git)?/?$", origin)
-    if m:
-        change.repo, change.web = f"{m[2]}/{m[3]}", f"https://{m[1]}/{m[2]}/{m[3]}"
+    m = re.match(r"^(?:(https?)://(?:[^@/]+@)?([^/]+)/|(?:ssh://git@([^/:]+)(?::\d+)?/|git@([^/:]+):))([^/]+)/(.+?)(?:\.git)?/?$", origin)
+    if m:                                                          # the port of ssh says nothing about the one for browsers
+        change.repo, change.web = f"{m[5]}/{m[6]}", f"{m[1] or 'https'}://{m[2] or m[3] or m[4]}/{m[5]}/{m[6]}"
     return change
 
 
