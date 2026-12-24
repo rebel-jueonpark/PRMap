@@ -161,6 +161,8 @@ else:
     diff = compare(change)
 ```
 
+`fetch`가 돌려준 값에는 지도에 쓰지 않는 것도 들어 있습니다. `change.body`는 PR 설명이고, `change.patch`는 파일마다 바뀐 줄입니다. 구조를 읽지 않는 파일의 변경도 `patch`에는 있고, 바이너리와 2MB가 넘는 파일은 빠집니다.
+
 구조 문서는 `nodes`(file, class, function, method)와 `edges`(import, inherit, call), `externals`, `missing`, `skipped`로 되어 있습니다. 노드의 `form`은 구조체, 인터페이스, 트레잇처럼 클래스가 실제로 무엇인지 알려 주고, `lang`은 `python, typescript, javascript, go, rust, java, c, cpp` 가운데 하나입니다. C와 C++에서 `form`이 `declaration`인 노드는 선언이고, 그 코드가 저장소에 있으면 코드 쪽 노드의 id가 `definition`에 들어 있습니다. 호출은 선언이 아니라 코드 쪽으로 이어집니다. 순서는 늘 같습니다.
 
 비교 지도를 다른 웹 화면 안에 넣을 때는 `page(diff, embedded=True)`로 제목 줄을 뺀 페이지를 만들어 `<iframe sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox">`에 넣습니다. 지도에는 남의 코드에서 온 이름이 들어 있으므로 이렇게 떼어 두는 편이 안전합니다. 마지막 값은 지도에서 연 GitHub 화면이 보통 탭처럼 동작하게 합니다.
