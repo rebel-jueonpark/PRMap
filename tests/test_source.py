@@ -37,7 +37,7 @@ def offline(*args, **kwargs):
 def answer(**more):
     def reply(request, timeout=None):
         reply.request = request
-        data = {"title": "Add c to the shop", "user": {"login": "kim"}, "base": {"ref": more.get("ref", "main"), "sha": more.get("sha", "")}, "head": {"ref": "topic", "label": "kim:topic"}}
+        data = {"title": "Add c to the shop", "body": more.get("body"), "user": {"login": "kim"}, "base": {"ref": more.get("ref", "main"), "sha": more.get("sha", "")}, "head": {"ref": "topic", "label": "kim:topic"}}
         return io.BytesIO(json.dumps(data).encode())
     return reply
 
@@ -58,6 +58,52 @@ def test_what_the_api_knows_is_used(pull, monkeypatch):
     assert (c.title, c.author, c.base_name, c.head_name, c.notes) == ("Add c to the shop", "kim", "main", "kim:topic", [])
     assert reply.request.full_url == "https://api.github.com/repos/acme/shop/pulls/7"
     assert reply.request.unredirected_hdrs["Authorization"] == "Bearer secret" and "Authorization" not in reply.request.headers
+
+
+def test_what_changed_is_also_there_to_be_read(pull, monkeypatch):
+    c = from_pull_request(URL, remote=pull.address)
+    assert (c.body, list(c.patch)) == ("", ["b.py", "c.py", "old.py"])
+    assert c.patch["b.py"] == "@@ -1,2 +1,3 @@\n def f():\n     return 1\n+# end\n"
+    for body in (None, "Because of #5"):
+        monkeypatch.setattr(urllib.request, "urlopen", answer(sha=pull.moved_on, body=body))
+        assert from_pull_request(URL, remote=pull.address).body == (body or "")
+
+
+def test_every_file_keeps_its_own_changes(repo):
+    lines = "1\n2\n3\n4\n5\n"
+    base = repo.commit("Start", {"a b.txt": "one\n", 'q"uote.txt': "one\n", "from.txt": lines, "turns.txt": "text\n", "gone.md": "# Gone\n", "mode.sh": "echo\n"})
+    (repo.folder / "image.png").write_bytes(b"\x89PNG\0\0")
+    (repo.folder / "값.txt").write_bytes("장바구니\n".encode("cp949"))
+    (repo.folder / "turns.txt").unlink()
+    (repo.folder / "turns.txt").symlink_to("a b.txt")
+    (repo.folder / "mode.sh").chmod(0o755)
+    repo.git("mv", "from.txt", "to.txt")
+    repo.commit("Change", {"a b.txt": "two\n", 'q"uote.txt': "diff --git a/x b/x\n", "to.txt": lines + "6\n"}, remove=["gone.md"])
+    c = from_repository(repo.folder, base)
+    assert c.patch == {
+        "a b.txt": "@@ -1 +1 @@\n-one\n+two\n",
+        'q"uote.txt': "@@ -1 +1 @@\n-one\n+diff --git a/x b/x\n",
+        "to.txt": "@@ -3,3 +3,4 @@\n 3\n 4\n 5\n+6\n",
+        "gone.md": "@@ -1 +0,0 @@\n-# Gone\n",
+        "값.txt": "@@ -0,0 +1 @@\n+장바구니\n",
+        "turns.txt": "@@ -1 +0,0 @@\n-text\n@@ -0,0 +1 @@\n+a b.txt\n\\ No newline at end of file\n",
+    }
+    assert set(c.status) - set(c.patch) == {"image.png", "mode.sh"}, "no line of these changed"
+
+
+def test_pictures_and_the_like_are_not_downloaded(repo, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", offline)
+    picture = repo.folder / "Photo.PNG"
+    picture.write_bytes(b"\x89PNG\0\1")
+    repo.commit("Start", {"notes.md": "one\n"})
+    repo.git("checkout", "-q", "-b", "topic")
+    picture.write_bytes(b"\x89PNG\0\2")
+    push(repo, {"notes.md": "two\n"})
+    c = from_pull_request(URL, remote=f"file://{repo.folder}")
+    assert set(c.status) == {"notes.md", "Photo.PNG"} and set(c.patch) == {"notes.md"}
+    copy = source.Git(source.cache_dir() / "repos/github.com/acme/shop.git")
+    there = copy.line("cat-file", "--batch-all-objects", "--batch-check=%(objectname)").split()
+    assert c.head.oids["notes.md"] in there and c.head.oids["Photo.PNG"] not in there
 
 
 @pytest.mark.parametrize(("address", "clone", "api"), [

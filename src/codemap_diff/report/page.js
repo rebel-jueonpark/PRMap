@@ -508,6 +508,16 @@ const out = (href, text, cls) => href ? el('a', { href, target: '_blank', rel: '
 const at = (side, path, line, cls = 'at') => out(blob(side, path, line), `${tail(path)}:${line}`, cls) || el('span', { class: 'dim' }, `${tail(path)}:${line}`);
 const more = n => n > 0 ? el('p', { class: 'dim' }, `이 밖에 ${n}개가 더 있습니다.`) : null;
 
+const meant = meaning([
+  ...D.symbols.filter(s => s.kind !== 'file').map(s => ({ ...s, pick: ['symbol', s.id], full: [s.id, symName(s)], last: s.name })),
+  ...D.files.map(f => ({ ...f, pick: ['file', f.id], full: [f.path], last: tail(f.path) })),
+  ...D.components.map(c => ({ ...c, pick: ['component', c.id], full: [c.id] })),
+]);
+const say = explanations({
+  el, ready: panel, later: f => requestAnimationFrame(f), send: m => parent.postMessage(m, '*'),
+  link: text => { const pick = meant(text); return pick && !same(pick, state.pick) ? go2(pick, code(text)) : null; },
+});
+
 function summaryTab() {
   const c = D.summary.code, t = D.summary.test;
   const cell = n => el('td', { class: n ? '' : 'zero' }, n ? String(n) : '0');
@@ -519,6 +529,7 @@ function summaryTab() {
     el('ul', { class: 'list' }, f.items.map(i => el('li', {}, el('span', { class: 'grow' }, i.edge ? go2(['component-edge', D.component_edges.find(e => e.source === i.edge[0] && e.target === i.edge[1])], i.text) : target(i.node) ? go2(target(i.node), i.text) : i.text), i.path && at(i.side === 'old' ? 'base' : 'head', i.path, i.line)))), more(f.count - f.items.length));
   const tests = ['file', 'class', 'function'].map(k => t[k] && `${KIND[k]} ${Object.entries(t[k]).map(([s, n]) => `${n}개 ${s === 'body' ? '내용 변경' : WORD[s]}`).join(', ')}`).filter(Boolean);
   return [
+    say.show('overview', ''),
     el('ul', { class: 'lead' }, D.headline.map(h => el('li', {}, ticks(h)))),
     el('table', {}, el('thead', {}, el('tr', {}, ['', '추가', '삭제', '이동', '변경', '내용만'].map(h => el('th', { scope: 'col' }, h)))), el('tbody', {},
       row('컴포넌트', { added: count(parts, 'added'), removed: count(parts, 'removed'), modified: parts.filter(x => x.status === 'modified' && x.structural).length, body: parts.filter(weak).length }),
@@ -529,7 +540,7 @@ function summaryTab() {
     kinds('note').length ? [el('h3', {}, '참고할 점'), kinds('note').map(show)] : null,
     D.other_files.length ? [el('h3', {}, '지도에 없는 변경'), unread('구조를 읽지 않는 파일', D.other_files.filter(f => !f.partly)), unread('일부만 읽은 파일', D.other_files.filter(f => f.partly))] : null,
     el('h3', {}, '이 지도를 읽는 법'),
-    el('p', { class: 'dim' }, `코드를 실행하지 않고 읽어서 만든 결과이고, AI가 추측한 내용은 없습니다. 어디를 부르는지 코드만으로 알 수 없는 호출은 그리지 않습니다. 변경 전은 ${D.base.name}에서 이 변경이 갈라져 나온 커밋(${D.base.commit.slice(0, 7)})입니다.`),
+    el('p', { class: 'dim' }, `지도와 표는 코드를 실행하지 않고 읽어서 만들었고, AI가 추측한 내용은 없습니다.${say.offered() ? ' ‘설명 만들기’로 만든 글만 AI가 씁니다.' : ''} 어디를 부르는지 코드만으로 알 수 없는 호출은 그리지 않습니다. 변경 전은 ${D.base.name}에서 이 변경이 갈라져 나온 커밋(${D.base.commit.slice(0, 7)})입니다.`),
     D.components_beyond ? el('p', { class: 'dim' }, `이 변경과 멀리 떨어진 컴포넌트 ${D.components_beyond}개는 지도에서 뺐습니다.`) : null,
     D.notes.map(n => el('p', { class: 'dim' }, n)),
   ];
@@ -599,6 +610,7 @@ function componentPane(c) {
     el('h2', {}, tag(c), ' ', part(c.id)),
     facts(`컴포넌트 · ${c.status === 'same' ? '바뀐 코드 없음' : c.status === 'added' ? '새로 생김' : c.status === 'removed' ? '없어짐' : c.structural ? '구조가 바뀜' : '내용만 바뀜'} · 파일 ${c.files.base}개 → ${c.files.head}개`, c.leading.length && [`많이 쓰이는 ${TYPE}: `, c.leading.map((n, i) => [i ? ', ' : '', code(n)])]),
     inside.length ? el('div', { class: 'acts' }, el('button', { onclick: () => dive(['component', c.id]) }, '이 안의 파일 보기'), el('button', { onclick: () => { state.level = 'symbols'; state.focus = ['component', c.id]; refresh(); } }, `${TYPE}·함수 보기`)) : null,
+    c.status !== 'same' && say.show('component', c.id),
     ['file', 'class', 'function'].filter(k => c.counts[k]).map(k => el('p', {}, `${KIND[k]}: ${Object.entries(c.counts[k]).map(([s, n]) => `${words[s]} ${n}`).join(', ')}`)),
     linkList('쓰는 컴포넌트', uses, line('target')), linkList('이 컴포넌트를 쓰는 곳', used, line('source')),
     inside.length ? [el('h3', {}, `바뀐 파일 ${inside.length}`), el('ul', { class: 'list' }, inside.map(f => el('li', {}, tag(f), el('span', { class: 'grow' }, go2(['file', f.id], beyond(f.path, c.id) + tail(f.path)), f.old_path ? el('span', { class: 'dim' }, f.component === c.id ? ` 이전: ${f.old_path}` : ` 옮겨 감: ${f.path}`) : null))))] : null,
@@ -616,6 +628,7 @@ function filePane(f) {
     facts(`파일 · ${f.status === 'same' ? '그대로' : weak(f) ? '내용만 바뀜' : WORD[f.status]} · ${loc}`, f.old_path && `이전 경로: ${f.old_path}`, f.doc),
     el('div', { class: 'acts' }, out(inDiff(f.id), 'PR에서 보기'), f.status !== 'added' && out(blob('base', f.old_path || f.path), '변경 전 코드'), f.status !== 'removed' && out(blob('head', f.path), '변경 후 코드'),
       inside.length ? el('button', { onclick: () => dive(['file', f.id]) }, `${TYPE}·함수 보기`) : null),
+    f.status !== 'same' && say.show('file', f.id),
     inside.length ? [el('h3', {}, `바뀐 ${TYPE}·함수 ${inside.length}`), el('ul', { class: 'list' }, inside.map(s => el('li', {}, tag(s), el('span', { class: 'grow' }, go2(['symbol', s.id], code(symName(s))), el('span', { class: 'dim' }, ' ' + changeText(s))))))] : null,
     linkList('쓰는 파일', uses, line('target')), linkList('이 파일을 쓰는 곳', used, line('source')),
     hidden > 0 ? el('p', { class: 'dim' }, `지도에 없는 파일 ${hidden}개도 이 파일을 씁니다.`) : null,
@@ -638,6 +651,7 @@ function symbolPane(s) {
     differ ? [el('div', { class: 'sign' }, p), el('div', { class: 'sign' }, q)] : el('div', { class: 'sign' }, b ? q : p),
     s.changes?.includes('bases') && signs(a) === signs(b) ? el('p', {}, '상위 타입: ', code(bases(a)), ' → ', code(bases(b))) : null,
     el('div', { class: 'acts' }, s.status !== 'same' ? out(inDiff(s.file, b ? 'head' : 'base', (b || a).line), 'PR에서 보기') : null, a ? out(blob('base', a.path, a.line, a.end), '변경 전 코드') : null, b ? out(blob('head', b.path, b.line, b.end), a ? '변경 후 코드' : '코드 보기') : null),
+    s.status !== 'same' && say.show('symbol', s.id),
     inner.length ? [el('h3', {}, `바뀐 메서드 ${inner.length}`), el('ul', { class: 'list' }, inner.map(m => el('li', {}, tag(m), el('span', { class: 'grow' }, go2(['symbol', m.id], code(m.name)), el('span', { class: 'dim' }, ' ' + changeText(m))))))] : null,
     linkList('부르거나 물려받는 것', uses, line('target')),
     linkList('새로 이어지거나 끊긴 쪽', used, line('source')),
@@ -663,6 +677,8 @@ function edgePane(kind, e) {
 }
 const oldPath = id => { const s = syms.get(id), f = files.get(id.split('::')[0].replace(/ \(이전\)$/, '')); return s?.old?.path || f?.old_path || id.split('::')[0].replace(/ \(이전\)$/, ''); };
 
+let read = 0;                                                // how far down someone has read the summary, for when they come back
+$('pane').addEventListener('scroll', () => { if (state.tab === 'sum') read = $('pane').scrollTop; });
 function panel() {
   for (const b of document.querySelectorAll('.tabs button')) b.setAttribute('aria-selected', b.dataset.v === state.tab);
   const p = state.pick, pane = $('pane');
@@ -670,7 +686,7 @@ function panel() {
     : p[0] === 'component' ? componentPane(comps.get(p[1]) || { id: p[1], status: 'same', files: { base: 0, head: 0 }, counts: {}, leading: [] }) : p[0] === 'file' ? filePane(files.get(p[1])) : p[0] === 'symbol' ? symbolPane(syms.get(p[1])) : edgePane(...p);
   pane.replaceChildren(...[(state.tab === 'sum' ? summaryTab : state.tab === 'all' ? listTab : one)()].flat(9).filter(Boolean));
   pane.setAttribute('aria-labelledby', 't-' + state.tab);
-  pane.scrollTop = 0;
+  pane.scrollTop = state.tab === 'sum' ? read : 0;
 }
 
 // -- controls ---------------------------------------------------------------------------------------------------------
@@ -736,5 +752,9 @@ const readable = level => { state.level = level; return (level !== 'symbols' || 
 state.level = shape || parts.length > 3 ? 'components' : ['symbols', 'files'].find(readable) || 'components';
 if (!parts.length && D.components.some(c => c.test && c.status !== 'same')) { state.tests = true; state.level = 'files'; }
 refresh();
+if (document.body.classList.contains('embedded') && parent !== window) {
+  addEventListener('message', e => { if (e.source === parent) say.hear(e.data); });
+  say.start();
+}
 new ResizeObserver(() => { if (!moved && G) fit(); }).observe(map);
 }

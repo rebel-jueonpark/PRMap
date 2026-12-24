@@ -16,13 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import lang
-from .facts import readable
+from .facts import decoded, readable
 
 try:
     import fcntl
 except ImportError:                           # Windows
     fcntl = None
 
+# Files without lines that a person could read. There is no need to download them to see what changed.
+BINARY = """7z a bin bmp bz2 ckpt db dll dylib exe gif gz h5 ico jar jpeg jpg lib mov mp3 mp4 npy npz o onnx otf pb pdf pickle pkl png pt pth
+    pyc rar safetensors so tar tflite tgz ttf wasm webm webp whl woff woff2 xls xlsx xz zip zst""".split()
 NAME = r"(?!\.{1,2}/)[\w.-]+"
 PR_URL = re.compile(rf"^(?P<scheme>https?)://(?P<host>{NAME}(?::\d+)?)/(?P<owner>{NAME})/(?P<repo>{NAME})/pull/(?P<number>\d+)", re.A)
 
@@ -48,7 +51,9 @@ class Change:
     head: Version
     renames: dict[str, str]                   # old path -> new path
     status: dict[str, str]                    # path -> A, M, D or R
+    patch: dict[str, str] = field(default_factory=dict)      # path -> its changed lines as git shows them, also for files that are not read
     title: str = ""
+    body: str = ""                            # what the author wrote about it
     url: str = ""
     repo: str = ""
     web: str = ""                             # address of the repository in a browser, for links to lines
@@ -125,7 +130,7 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
     change = _between(git, fork, head, say)
     trim_copies(cache_limit() * 3 // 4)
     change.title, change.url, change.number = title, f"{web}/pull/{number}", number
-    change.repo, change.web, change.author = f"{owner}/{repo}", web, (info or {}).get("author", "")
+    change.repo, change.web, change.author, change.body = f"{owner}/{repo}", web, (info or {}).get("author", ""), (info or {}).get("body", "")
     change.base_name, change.head_name = target, (info or {}).get("head") or f"PR #{number}"
     change.notes = notes
     return change
@@ -234,7 +239,7 @@ def _about(data: dict) -> dict:
     """What GitHub says about a pull request."""
     return {
         "title": data["title"], "author": (data.get("user") or {}).get("login", ""), "base": data["base"]["ref"], "base_sha": data["base"]["sha"],
-        "head": data["head"]["label"] if data["head"].get("label") else data["head"]["ref"],
+        "head": data["head"]["label"] if data["head"].get("label") else data["head"]["ref"], "body": data.get("body") or "",
     }
 
 
@@ -330,7 +335,7 @@ def from_repository(folder: str | Path, base: str, head: str = "HEAD", say=lambd
     change = _between(git, fork, new, say)
     change.title = pull.get("title") or git.line("log", "-1", "--format=%s", new)
     change.base_name, change.head_name = pull.get("base", base), pull.get("head", head)
-    change.number, change.url, change.author = pull.get("number"), pull.get("url", ""), pull.get("author", "")
+    change.number, change.url, change.author, change.body = pull.get("number"), pull.get("url", ""), pull.get("author", ""), pull.get("body", "")
     change.repo = Path(git.line("rev-parse", "--show-toplevel", check=False) or str(folder)).resolve().name
     origin = git.line("config", "--get", "remote.origin.url", check=False)
     m = re.match(r"^(?:(https?)://(?:[^@/]+@)?([^/]+)/|(?:ssh://git@([^/:]+)(?::\d+)?/|git@([^/:]+):))([^/]+)/(.+?)(?:\.git)?/?$", origin)
@@ -357,7 +362,23 @@ def _between(git: Git, base: str, head: str, say) -> Change:
         else:
             status[fields[i + 1]] = "M" if code == "T" else code
             i += 2
-    return Change(versions[0], versions[1], renames, status)
+    return Change(versions[0], versions[1], renames, status, _patch(git, base, head))
+
+
+def _patch(git: Git, base: str, head: str) -> dict[str, str]:
+    """The changed lines of each file. There are none for binary files, for files that only moved, and for those over 2 MB."""
+    left_out = [f":(top,exclude,icase)*.{ending}" for ending in BINARY]
+    text = git.run("-c", "core.bigFileThreshold=2m", "diff-tree", "-r", "-M", "-p", "--no-ext-diff", "--no-textconv", base, head, "--", *left_out)
+    out = {}
+    for part in re.split(rb"^diff --git ", text, flags=re.M)[1:]:
+        if m := re.search(rb"^--- (.+)\n\+\+\+ (.+)\n(?=@@ )", part, re.M):
+            name = m[1] if m[2] == b"/dev/null" else m[2]
+            if name.startswith(b'"'):
+                name = name[1:-1].decode("unicode_escape").encode("latin-1")      # git escapes such a name, byte by byte
+            path = readable(name.removesuffix(b"\t")[2:])
+            lines = decoded(part[m.end():])
+            out[path] = out.get(path, "") + (part[m.end():].decode("utf-8", "replace") if lines is None else lines)
+    return out
 
 
 def _tree(git: Git, commit: str) -> dict[str, str]:
