@@ -160,3 +160,18 @@ def one_line(data: bytes, limit: int = 2000) -> str:
     text = " ".join(data.decode("utf-8", "replace").split())
     text = text.replace("( ", "(").replace(" )", ")").replace(",)", ")").replace("[ ", "[").replace(" ]", "]")
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def decoded(raw: bytes) -> str | None:
+    """Text in UTF-8, or in CP949 as older sources and names from Korean Windows are."""
+    for encoding in ("utf-8", "cp949"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            pass
+    return None
+
+
+def readable(path: bytes) -> str:
+    """A path as text. Git and Linux only keep bytes, so each part of it may be in another encoding."""
+    return "/".join(p.decode("utf-8", "backslashreplace") if (text := decoded(p)) is None else text for p in path.split(b"/"))

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import lang
+from .facts import readable
 
 try:
     import fcntl
@@ -262,7 +263,7 @@ def _between(git: Git, base: str, head: str, say) -> Change:
     data = _blobs(git, wanted)
     versions = [Version(c, t, {p: data[o] for p, o in t.items() if o in data and (lang.language_of(p) or lang.is_config(p))}) for c, t in ((base, old), (head, new))]
     renames, status = {}, {}
-    fields = git.run("diff", "--no-ext-diff", "-M", "--name-status", "-z", base, head).decode("utf-8", "surrogateescape").split("\0")
+    fields = [readable(f) for f in git.run("diff", "--no-ext-diff", "-M", "--name-status", "-z", base, head).split(b"\0")]
     i = 0
     while i < len(fields) - 1:
         code = fields[i][:1]
@@ -283,7 +284,7 @@ def _tree(git: Git, commit: str) -> dict[str, str]:
             meta, path = record.split(b"\t", 1)
             mode, kind, oid = meta.split()
             if kind == b"blob" and mode != b"120000":              # neither links nor submodules
-                out[path.decode("utf-8", "surrogateescape")] = oid.decode()
+                out[readable(path)] = oid.decode()
     return out
 
 
