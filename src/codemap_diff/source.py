@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import contextlib
+import glob
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -60,6 +63,14 @@ def cache_dir() -> Path:
     return Path(root)
 
 
+def cache_limit() -> int:
+    """How many bytes the cache may take, in all."""
+    megabytes = os.environ.get("CODEMAP_CACHE_MB") or "5000"
+    if not megabytes.isdigit():
+        raise SourceError(f"CODEMAP_CACHE_MB는 숫자로 적어 주세요: {megabytes}")
+    return int(megabytes) * 1_000_000
+
+
 class Git:
     def __init__(self, folder: str | Path):
         self.folder = str(folder)
@@ -111,6 +122,7 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
             notes.append(f"GitHub API에 연결하지 못해 대상 브랜치를 {target}(기본 브랜치)로 보았습니다. 다른 브랜치로 보낸 PR이면 비교가 맞지 않습니다.")
     title = (info or {}).get("title") or _title(git, tip, number, head)
     change = _between(git, fork, head, say)
+    trim_copies(cache_limit() * 3 // 4)
     change.title, change.url, change.number = title, f"{web}/pull/{number}", number
     change.repo, change.web, change.author = f"{owner}/{repo}", web, (info or {}).get("author", "")
     change.base_name, change.head_name = target, (info or {}).get("head") or f"PR #{number}"
@@ -118,21 +130,67 @@ def from_pull_request(url: str, base: str | None = None, remote: str | None = No
     return change
 
 
+# -- the copies that are kept ------------------------------------------------------------------------
 @contextlib.contextmanager
-def _alone(folder: Path):
-    """Two runs must not fetch into the same copy at once."""
+def _alone(folder: Path, wait: bool = True):
+    """Two runs must not fetch into the same copy at once. Gives False if another one is at it and this one does not wait."""
     folder.parent.mkdir(parents=True, exist_ok=True)
-    with open(f"{folder}.lock", "w") as lock:
+    with open(f"{folder}.lock", "a") as lock:
         if fcntl:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+            except BlockingIOError:
+                yield False
+                return
+            _clear_up(folder)
+        yield True
+
+
+def _clear_up(folder: Path):
+    """Removes what a run that was killed left behind: half a clone, and locks of git that would stop every run after it."""
+    for half in folder.parent.glob(f"{glob.escape(folder.name)}-*.half"):
+        shutil.rmtree(half, ignore_errors=True)
+    for lock in (*folder.glob("*.lock"), *(folder / "refs").rglob("*.lock"), *(folder / "reftable").glob("*.lock")):
+        with contextlib.suppress(OSError):
+            if time.time() - lock.stat().st_mtime > 10:            # git needs them for a moment only, also when it tidies up by itself
+                lock.unlink()
+
+
+def trim_copies(limit: int):
+    """Keeps the copies below this many bytes. What was not used for longest goes first, and is fetched again when it is needed."""
+    total = 0
+    for folder in sorted((cache_dir() / "repos").glob("*/*/*.git"), key=_last_use, reverse=True):
+        total += _size(folder)
+        if total > limit and time.time() - _last_use(folder) > 3600:      # a run may still be reading from it
+            with _alone(folder, wait=False) as mine:
+                if mine:
+                    gone = folder.with_name(f"{folder.name}-old.half")      # at once, so that a run never finds a part of it
+                    folder.rename(gone)
+                    shutil.rmtree(gone, ignore_errors=True)
+
+
+def _last_use(folder: Path) -> float:
+    try:
+        return os.path.getmtime(f"{folder}.lock")
+    except OSError:
+        return 0
+
+
+def _size(folder: Path) -> int:
+    total = 0
+    for place, _, names in os.walk(folder):
+        for name in names:
+            with contextlib.suppress(OSError):                     # git may be tidying up at this moment
+                total += os.path.getsize(os.path.join(place, name))
+    return total
 
 
 def _mirror(folder: Path, remote: str, name: str, say) -> Git:
     """A bare copy that holds the history but only downloads the files it is asked for."""
+    os.utime(f"{folder}.lock")
     if not (folder / "HEAD").exists():
         say(f"{name} 저장소를 처음 받는 중")
-        with tempfile.TemporaryDirectory(prefix=f"{folder.name}-", dir=folder.parent, ignore_cleanup_errors=True) as half:      # a clone cut short leaves nothing behind
+        with tempfile.TemporaryDirectory(prefix=f"{folder.name}-", suffix=".half", dir=folder.parent, ignore_cleanup_errors=True) as half:
             done = subprocess.run(
                 ["git", "clone", "--quiet", "--bare", "--filter=tree:0", "--", remote, f"{half}/git"],
                 capture_output=True, env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"},
@@ -141,7 +199,10 @@ def _mirror(folder: Path, remote: str, name: str, say) -> Git:
                 message = done.stderr.decode("utf-8", "replace").strip().splitlines()
                 raise SourceError(f"{remote}를 받지 못했습니다. 주소와 git 접근 권한을 확인해 주세요. ({message[-1] if message else 'git clone 실패'})")
             os.replace(f"{half}/git", folder)
-    return Git(folder)
+    git = Git(folder)
+    if git.line("config", "--get", "remote.origin.url", check=False) != remote:      # the server moved, or is reached in another way
+        git.run("config", "remote.origin.url", remote)
+    return git
 
 
 def _token(server: str) -> str | None:

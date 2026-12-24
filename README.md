@@ -40,7 +40,7 @@ codemap-diff https://github.com/OWNER/REPO/pull/123 -f html,md -o result
 - 비교하는 두 시점은 GitHub의 "Files changed"와 같습니다. PR이 대상 브랜치에서 갈라져 나온 커밋과 PR의 마지막 커밋입니다.
 - 비공개 저장소는 이 컴퓨터의 git이 받을 수 있으면 됩니다. PR 제목과 대상 브랜치는 `GH_TOKEN`이 있으면 GitHub API에서 읽고, 없으면 git 기록에서 찾습니다. 토큰은 그 토큰의 서버에만 보냅니다.
 - 사내 GitHub도 PR 주소를 그대로 넣으면 됩니다. ssh로 받아야 하면 `--remote git@HOST:OWNER/REPO.git`을 붙입니다.
-- 받은 저장소와 읽은 결과는 `~/.cache/codemap-diff`에 둡니다. 지워도 되고, `CODEMAP_CACHE`로 옮길 수 있습니다. 다른 사람이 쓸 수 있는 폴더로는 옮기지 마세요.
+- 받은 저장소와 읽은 결과는 `~/.cache/codemap-diff`에 둡니다. 지워도 되고, `CODEMAP_CACHE`로 옮길 수 있습니다. 다른 사람이 쓸 수 있는 폴더로는 옮기지 마세요. 합쳐서 5GB를 넘으면 오래 안 쓴 것부터 스스로 지웁니다. 한도는 `CODEMAP_CACHE_MB`로 바꿉니다.
 
 ## 읽는 언어
 
