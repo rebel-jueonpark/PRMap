@@ -56,6 +56,21 @@ def test_what_the_api_knows_is_used(pull, monkeypatch):
     assert reply.request.unredirected_hdrs["Authorization"] == "Bearer secret" and "Authorization" not in reply.request.headers
 
 
+@pytest.mark.parametrize(("address", "clone", "api"), [
+    ("http://git.corp:3000/acme/shop/pull/7", "http://git.corp:3000/acme/shop.git", "http://git.corp:3000/api/v3/repos/acme/shop/pulls/7"),
+    ("https://git.corp/acme/shop/pull/7", "https://git.corp/acme/shop.git", "https://git.corp/api/v3/repos/acme/shop/pulls/7"),
+    ("http://github.com/acme/shop/pull/7", "https://github.com/acme/shop.git", "https://api.github.com/repos/acme/shop/pulls/7"),
+])
+def test_a_server_is_reached_the_way_its_address_says(pull, monkeypatch, address, clone, api):
+    monkeypatch.setattr(urllib.request, "urlopen", reply := answer())
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_1", f"url.{pull.address}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_1", clone)
+    c = from_pull_request(address)
+    assert reply.request.full_url == api and c.title == "Add c to the shop"
+    assert (c.web, c.url) == (clone.removesuffix(".git"), clone.removesuffix(".git") + "/pull/7")
+
+
 def test_after_a_merge_commit_the_change_is_still_seen(pull):
     pull.git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from kim/topic\n\nAdd c to the shop", "topic")
     c = from_pull_request(URL, remote=pull.address)
@@ -87,9 +102,19 @@ def test_an_unknown_pull_request_says_so(pull):
 def test_a_local_repository(pull):
     c = from_repository(pull.folder, "main", "topic")
     assert c.base.commit == pull.start and c.title == "Add c" and c.repo == "origin"
-    pull.git("remote", "add", "origin", "git@github.com:acme/shop.git")
+
+
+@pytest.mark.parametrize(("origin", "web"), [
+    ("git@github.com:acme/shop.git", "https://github.com/acme/shop"),
+    ("https://kim:secret@github.com/acme/shop", "https://github.com/acme/shop"),
+    ("https://git.corp:8443/acme/shop.git", "https://git.corp:8443/acme/shop"),
+    ("http://git.corp:3000/acme/shop.git", "http://git.corp:3000/acme/shop"),
+    ("ssh://git@git.corp:2222/acme/shop.git", "https://git.corp/acme/shop"),
+])
+def test_links_lead_to_the_server_the_repository_came_from(pull, origin, web):
+    pull.git("remote", "add", "origin", origin)
     c = from_repository(pull.folder, "main", "topic")
-    assert (c.repo, c.web) == ("acme/shop", "https://github.com/acme/shop")
+    assert (c.repo, c.web) == ("acme/shop", web)
 
 
 def test_a_github_actions_run_knows_its_pull_request(pull, monkeypatch, tmp_path):
@@ -120,13 +145,16 @@ def test_renames_are_followed_and_links_are_not(repo):
 def test_a_token_only_goes_to_its_own_server(monkeypatch):
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "GITHUB_SERVER_URL", "GH_HOST", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"):
         monkeypatch.delenv(name, raising=False)
+    servers = ("https://github.com", "https://git.corp", "http://git.corp", "https://evil.example")
     monkeypatch.setenv("GITHUB_TOKEN", "a")
-    assert [source._token(h) for h in ("github.com", "git.corp", "evil.example")] == ["a", None, None]
+    assert [source._token(s) for s in servers] == ["a", None, None, None]
     monkeypatch.setenv("GITHUB_SERVER_URL", "https://git.corp")
-    assert [source._token(h) for h in ("github.com", "git.corp", "evil.example")] == [None, "a", None]
+    assert [source._token(s) for s in servers] == [None, "a", None, None]
+    monkeypatch.setenv("GITHUB_SERVER_URL", "http://git.corp/")                    # in the clear only where that is how the server is run
+    assert [source._token(s) for s in servers] == [None, None, "a", None]
     monkeypatch.setenv("GH_HOST", "ghe.corp")
     monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "e")
-    assert source._token("ghe.corp") == "e"
+    assert [source._token(s) for s in ("https://ghe.corp", "http://ghe.corp")] == ["e", None]
 
 
 @pytest.mark.parametrize("url", ["https://github.com/../x/pull/1", "https://a@evil/x/y/pull/1", "https://github.com/x/y", "https://github.com/x/y/issues/1"])
