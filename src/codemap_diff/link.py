@@ -72,6 +72,7 @@ class Linker:
         self._parameters: dict = {}
         self._memo: dict = {}
         self._busy: set = set()
+        self._asked: set = set()
         for path, f in facts.items():
             ids, top = [], {}
             rule = self.rules[f.lang]
@@ -142,17 +143,36 @@ class Linker:
 
     def module_name(self, path, name, seen=None):
         """A name at the top level of a file, following re-exports."""
-        key = (path, name)
+        key, asked = (path, name), None
         if key in self._memo:
             return self._memo[key]
-        seen = seen or set()
-        if key in seen:
+        if seen is None:
+            seen, asked = set(), self.ask(path, name)
+            if not asked:
+                return None
+        elif key in seen:
             return None
         seen.add(key)
-        value = self._module_name(path, name, seen)
+        try:
+            value = self._module_name(path, name, seen)
+        finally:
+            self._asked.discard(asked)
         if len(seen) == 1 or value:
             self._memo[key] = value
         return value
+
+    def ask(self, *question):
+        """Marks a question as being answered, or gives None when it leads back to itself and would never end.
+
+        That is so for `const node: node = make()`, for `x = b.x` in a.py with `x = a.x` in b.py, and for
+        `auto size(T x) -> decltype(size(x.all))`. A question may well come up again on the way to its answer, and mostly that ends
+        by itself, because `_busy` and `_mro` stop loops too. It cannot end when neither has grown since the last time.
+        """
+        asked = (*question, len(self._busy), len(self._mro))
+        if asked in self._asked:
+            return None
+        self._asked.add(asked)
+        return asked
 
     def _module_name(self, path, name, seen):
         i = self.top[path].get(name)
@@ -342,6 +362,14 @@ class Linker:
             return ("I", value[1], value[2])
         return value if value and value[0] in "IC" else None
 
+    def declared(self, path, scope, expr):
+        """The same for a type that stands somewhere else, such as what a function returns: that may lead back to here."""
+        asked = self.ask(path, scope, expr)
+        try:
+            return self.instance(path, scope, expr) if asked else None
+        finally:
+            self._asked.discard(asked)
+
     # C++ templates
     def at(self, path, scope, types):
         """Types that go to another place, together with the place where they mean what they say."""
@@ -421,7 +449,7 @@ class Linker:
         held = types[0] if types else None
         if held and name in LISTS:
             return ("C", "t", held, *held[2:])
-        return self.instance(*held[2:], held[1]) if held else None
+        return self.declared(*held[2:], held[1]) if held else None
 
     def through(self, value, name, types=()):
         """What a method of an instance of a template gives."""
@@ -522,7 +550,7 @@ class Linker:
         if tag == "G":
             if value[2] == "pair" and name in PAIR:
                 part = value[3][PAIR.index(name)] if len(value[3]) > PAIR.index(name) else None
-                return self.instance(*part[2:], part[1]) if part else None
+                return self.declared(*part[2:], part[1]) if part else None
             found = self.member(value[1], name, call) if value[1] else None
             if found and found[0] != "K" and (call or found[0] != "D" or self.facts[found[1]].defs[found[2]].kind == "class"):
                 return found
@@ -540,7 +568,7 @@ class Linker:
             if found and found[0] == "D" and tag != "D":
                 target = self.facts[found[1]].defs[found[2]]
                 if target.kind == "method" and any(m.endswith("property") or m == "get" for m in target.marks):
-                    return self.instance(found[1], target.parent, target.returns) if target.returns else UNKNOWN
+                    return self.declared(found[1], target.parent, target.returns) if target.returns else UNKNOWN
             return found
         return None
 
@@ -653,7 +681,7 @@ class Linker:
                 if d.returns == ("n", "Self") and d.parent >= 0:
                     return ("I", path, d.parent)
                 returns = filled(d.returns, {**(names or {}), **self.given(path, i, types)}) if names or types else d.returns
-                return self.instance(path, i if self.rule(path).spaces else d.parent, returns)
+                return self.declared(path, i if self.rule(path).spaces else d.parent, returns)
             return None
         if tag == "K":
             _, box, name = value
