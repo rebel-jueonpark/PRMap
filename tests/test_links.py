@@ -1,6 +1,8 @@
 """Forms of code that the languages' own type checkers follow and that were once missed here."""
 from conftest import links, read
 
+from codemap_diff.link import Linker
+
 
 def test_the_module_around_a_file_is_meant_when_a_copy_has_the_same_name():
     go = {
@@ -514,3 +516,56 @@ def test_cpp_methods_with_one_name():
         "db.cpp::run -> db.cpp::Db.Query", "db.cpp::run -> db.h::Result.Print", "db.cpp::run -> db.cpp::Db.Join",
         "db.cpp::run -> db.h::Db.Get", "db.cpp::run -> db.h::Stream.Print",
     }
+
+
+def test_names_that_lead_back_to_themselves():
+    s = read({
+        "app.ts": """
+            declare var angular: angular.IAngularStatic;
+            export const app = angular.module("app", []);
+        """,
+        "go.mod": "module a\n",
+        "suite.go": """
+            package a
+
+            var _ = register(func() {
+                type size struct{ n int }
+                grow := func(size size) { use(size.n) }
+                grow(size{1})
+            })
+
+            func register(f func()) bool { return true }
+            func use(n int) {}
+        """,
+        "one.py": "import two\nlimit = two.limit\nlimit.check()\n",
+        "two.py": "import one\nlimit = one.limit\n",
+        "box.py": """
+            class Box:
+                @property
+                def side(self) -> box.side: ...
+            box = Box()
+            box.side.draw()
+        """,
+        "Cargo.toml": '[package]\nname = "a"\n',
+        "src/lib.rs": "mod get;\nmod put;\npub fn get() { get::one(); }\npub fn put() {}\n",
+        "src/get.rs": "use crate::put::*;\npub fn one() { two(); }\n",
+        "src/put.rs": "use crate::get::*;\npub fn two() { gone(); }\n",
+        "data/old.rs": "use super::*;\nfn step() { next(); }\nfn next() {}\n",
+        "tree.cc": """
+            template <class T> auto total(const T &x) -> decltype(total(x.left));
+            std::shared_ptr<decltype(root->get())> root;
+            std::pair<decltype(ends.first), int> ends;
+            void show(int n) { total(n).print(); root->print(); ends.first.print(); }
+        """,
+    })
+    assert links(s) == {
+        "suite.go -> suite.go::register", "suite.go -> suite.go::use", "box.py -> box.py::Box", "src/lib.rs::get -> src/get.rs::one",
+        "src/get.rs::one -> src/put.rs::two", "data/old.rs::step -> data/old.rs::next", "tree.cc -> tree.cc::total", "tree.cc::show -> tree.cc::total",
+    }
+
+
+def test_cpp_each_arrow_of_a_long_chain_is_followed_once(monkeypatch):
+    steps, value = [], Linker.value
+    monkeypatch.setattr(Linker, "value", lambda self, *place: steps.append(place) or value(self, *place))
+    read({"copy_test.cc": f"BENCHMARK(copy){'->Arg(8)' * 16};"})
+    assert len(steps) < 1000                                                     # 655,271 when every -> doubled them
