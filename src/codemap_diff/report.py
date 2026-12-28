@@ -14,14 +14,15 @@ ABOUT = (
 def page(diff: dict, embedded: bool = False) -> str:
     """embedded leaves out the heading, for a page that shows this one in a frame below a heading of its own."""
     here = files(__package__) / "report"
-    text = {name: (here / name).read_text("utf-8") for name in ("page.html", "page.css", "page.js", "dagre.min.js", "dagre.LICENSE.txt")}
+    names = ("page.html", "page.css", "explain.js", "page.js", "dagre.min.js", "dagre.LICENSE.txt")
+    text = {name: (here / name).read_text("utf-8") for name in names}
     library = text["dagre.min.js"].split("\n//# sourceMappingURL")[0].replace("/*! For license information please see dagre.min.js.LEGAL.txt */", "")
     name = f"{diff['title']} · 구조 비교" if diff.get("title") else "구조 비교"
     data = json.dumps(diff, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
     out = text["page.html"]
     for key, value in (
         ("title", html.escape(name)), ("about", html.escape(ABOUT)), ("css", text["page.css"]), ("look", "embedded" if embedded else "whole"),
-        ("dagre", f"/* @dagrejs/dagre 3.1.5 */\n{text['dagre.LICENSE.txt'].strip()}\n{library.strip()}"), ("js", text["page.js"]), ("data", data),
+        ("dagre", f"/* @dagrejs/dagre 3.1.5 */\n{text['dagre.LICENSE.txt'].strip()}\n{library.strip()}"), ("js", text["explain.js"] + text["page.js"]), ("data", data),
     ):
         before, after = out.split("{{" + key + "}}", 1)
         out = before + value + after

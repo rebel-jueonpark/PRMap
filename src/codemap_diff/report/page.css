@@ -124,6 +124,19 @@ marker.move path { fill: var(--ink2) }
 .lead li + li { margin-top: 7px; font-size: 15px }
 .lead code { font-weight: 600 }
 .dim { color: var(--ink2); font-size: 14px }
+.tell { width: 100%; padding: 9px 12px; margin: 0 0 14px; border: 0; border-radius: 8px; background: var(--ink); color: var(--paper); font-weight: 650 }
+.told { margin: 0 0 16px; font-size: 14.5px }
+.told > :not(summary) { margin-left: 0 }
+.told summary { font-weight: 650; padding-top: 0 }
+.told > ul, .told > ol { margin-block: 6px; padding-left: 19px }
+.told li { margin: 5px 0 }
+.told li > ul, .told li > ol { margin: 0; padding-left: 17px }
+.told pre { margin: 6px 0; padding: 8px 10px; border-radius: 7px; background: var(--quiet); font: 13px/1.5 var(--mono); overflow-x: auto }
+.told .link { text-decoration: underline; text-decoration-color: var(--wire); text-underline-offset: 3px }
+.told .link:hover { text-decoration-color: currentColor }
+.unknown { color: var(--ink2); text-decoration: line-through }
+.dots::after { content: '…' }
+.trouble .link { text-decoration: underline }
 table { border-collapse: collapse; width: 100%; font-size: 14px; font-variant-numeric: tabular-nums }
 th, td { text-align: right; padding: 5px 4px; border-bottom: 1px solid var(--line); font-weight: 400 }
 th:first-child { text-align: left }
