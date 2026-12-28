@@ -1,6 +1,8 @@
 """Forms of code that the languages' own type checkers follow and that were once missed here."""
 from conftest import links, read
 
+from codemap_diff.link import Linker
+
 
 def test_the_module_around_a_file_is_meant_when_a_copy_has_the_same_name():
     go = {
@@ -560,3 +562,10 @@ def test_names_that_lead_back_to_themselves():
         "suite.go -> suite.go::register", "suite.go -> suite.go::use", "box.py -> box.py::Box", "src/lib.rs::get -> src/get.rs::one",
         "src/get.rs::one -> src/put.rs::two", "data/old.rs::step -> data/old.rs::next", "tree.cc -> tree.cc::total", "tree.cc::show -> tree.cc::total",
     }
+
+
+def test_cpp_each_arrow_of_a_long_chain_is_followed_once(monkeypatch):
+    steps, value = [], Linker.value
+    monkeypatch.setattr(Linker, "value", lambda self, *place: steps.append(place) or value(self, *place))
+    read({"copy_test.cc": f"BENCHMARK(copy){'->Arg(8)' * 16};"})
+    assert len(steps) < 1000                                                     # 655,271 when every -> doubled them

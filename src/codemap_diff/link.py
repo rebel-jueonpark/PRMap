@@ -297,10 +297,11 @@ class Linker:
 
     def reach(self, path, scope, expr, call=False):
         """What x.name or x->name is, after what x is."""
-        owner = self.value(path, scope, expr[1])
+        points = expr[1] and expr[1][0] == "p"
+        whole = self.value(path, scope, expr[1][1] if points else expr[1])         # only once: a second time doubles the work with every ->
+        owner = self.pointed(whole) if points else whole
         value = self.member(owner, expr[2], call) if owner else None
-        if expr[1] and expr[1][0] == "p" and (not value or value[0] == "K"):       # x may be a plain pointer to a smart one
-            whole = self.value(path, scope, expr[1][1])
+        if points and (not value or value[0] == "K"):                              # x may be a plain pointer to a smart one
             other = self.member(whole, expr[2], call) if whole and whole != owner else None
             if other and other[0] != "K":
                 return whole, other
